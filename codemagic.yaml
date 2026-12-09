@@ -24,7 +24,10 @@
 #    · MBHost-unsigned-app.zip     —— 同一个 .app 的 zip（下载更稳，保住权限位）
 #    · MBHost-shell-unsigned.ipa   —— 空壳 ipa（只有宿主、没有微信 payload），
 #                                     用来先验证「能不能装、能不能启动」，不是最终交付物
-#    · build.log                   —— xcodebuild 全量日志
+#    · build.log                   —— xcodebuild 全量日志；它不是单独一项 —— Codemagic 只把
+#                                     ipa/app/zip/apk/aab/aar/pkg/jar/xarchive/dSYM.zip/
+#                                     mapping.txt/flutter_drive.log 单列，其余打进
+#                                     {project}_{version}_artifacts.zip 一起下载
 #
 #  交付链的终点不是这里：微信 payload 有 500MB，不进仓库也不进 CI。
 #  完整 ipa 在本地组装：
