@@ -59,7 +59,11 @@ env:
 jobs:
   build:
     name: MBHost arm64 (linux cross-compile)
-    runs-on: ubuntu-24.04
+    # jammy 而不是 24.04：这套 2020 年的工具链动态链接 libtinfo.so.5，
+    # 而 24.04 只剩 libtinfo.so.6，且 .so.6 不带 `NCURSES_TINFO_5.0.19991023`
+    # 这个版本符号 —— 光建兼容链接不够，必须拿到真正的 ncurses5 库。
+    # jammy 的 main 源里就有 libtinfo5。
+    runs-on: ubuntu-22.04
     timeout-minutes: 30
 
     steps:
