@@ -31,7 +31,10 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # 必须是 false。设成 true 时，每次 push 都会把「正在排队等 macOS 机器」的
+  # 那个 run 直接取消 —— macOS runner 本来就难排，变成永远排不到的死循环。
+  # 代价是并发推两次会跑两个 run，这在当前阶段是可接受的。
+  cancel-in-progress: false
 
 env:
   # xcodegen 版本固定：2.42.0 的 release asset 复核可下载（HTTP 200）
