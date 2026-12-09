@@ -86,20 +86,38 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p tc
-          curl -fL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 900 \
-               -o tc.tar.lzma "$TOOLCHAIN_URL"
-          ls -l tc.tar.lzma
-          tar --lzma -xf tc.tar.lzma -C tc
-          TC="$PWD/tc/ios-arm64e-clang-toolchain"
-          if [ ! -x "$TC/bin/clang" ]; then
-            echo "解压后没找到 clang，实际内容："
-            find tc -maxdepth 3 -type d | head -30
+          echo "GET $TOOLCHAIN_URL"
+          # 不用 -f：要看到真实 HTTP 码，而不是被 curl 直接吞成一个退出码
+          CODE=$(curl -L -o tc.tar.lzma -w '%{http_code}' \
+                      --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 900 \
+                      "$TOOLCHAIN_URL" || echo "curl_exit_$?")
+          echo "HTTP = $CODE"
+          ls -l tc.tar.lzma || true
+          file tc.tar.lzma || true
+          size=$(stat -c %s tc.tar.lzma 2>/dev/null || echo 0)
+          if [ "$size" -lt 50000000 ]; then
+            echo "下载不完整（$size 字节，期望约 107557840）"
+            head -c 300 tc.tar.lzma || true
             exit 1
           fi
+
+          echo "---- 解压（先 xz -dc 出 tar，再 tar -xf；绕开 tar --lzma 的发行版差异）"
+          which xz tar
+          xz -dc tc.tar.lzma > tc.tar || { echo "xz 解压失败"; exit 1; }
+          ls -l tc.tar
+          tar -xf tc.tar -C tc
+          find tc -maxdepth 3 -type d | head -20
+
+          BIN="$(find tc -type f -name clang | head -1)"
+          if [ -z "$BIN" ]; then
+            echo "没找到 clang，实际文件："
+            find tc -type f | head -40
+            exit 1
+          fi
+          TC="${BIN%/bin/clang}"
           echo "TC=$TC" >> "$GITHUB_ENV"
           ls "$TC/bin" | head -20
           "$TC/bin/clang" --version | head -3
-          "$TC/bin/ld" -v 2>&1 | head -3 || true
 
       - name: 下载 iPhoneOS SDK（theos/sdks，stripped 头文件 + .tbd 存根）
         run: |
