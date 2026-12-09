@@ -1,0 +1,257 @@
+# =============================================================================
+#  linux-ios.yml —— 在 Linux runner 上交叉编译出 arm64 的 iOS 宿主二进制
+#
+#  为什么要有这条：macOS 的构建通道全都卡在「等机器」上
+#    · GitHub Actions 的 macOS runner：这个账号排队 ~15 分钟后 cancelled，从不分机器
+#    · Codemagic 免费层 mac_mini_m2：waiting 十几分钟还在等公共池的机器
+#      官方文档写明 waiting 就是「已拿到并发名额，正在向云要机器」，
+#      而 Highest priority 只在**本账号**队列内排序、绑卡也不会变更快的机器池，
+#      所以在那条路上没有可操作的加速手段，只有等。
+#    · Linux 交叉编译服务器 43.240.127.34：三个端口直连与走代理隧道全部超时，不可达
+#
+#  这条通道把「等机器」换成「不等」：ubuntu runner 通常 20-60 秒就绪，
+#  用 sbingner 的 clang10 + ld64 + ldid 工具链 + theos 的 iPhoneOS SDK，
+#  直接产出 arm64 MH_EXECUTE，再用 tools/make_app.py 拼成 .app。
+#  这条路本项目在 CentOS 7 上已经跑通过（见 notes/Linux上编译iOS.md），
+#  这里只是把它搬到 CI 上，不再依赖那台失联的服务器。
+#
+#  要点（为什么这么写）
+#    · 工具链要 LD_LIBRARY_PATH 指向自带 lib，否则 clang 找不到自己的运行时
+#    · 编译用 -isysroot 指 SDK，链接用 -syslibroot（ld64 的写法与之不同）
+#    · -platform_version ios <minos> <sdkver> 决定 LC_BUILD_VERSION 的 platform=IOS，
+#      少了它就变成 macOS 目标，链进 ipa 会被安装器拒
+#    · minos 必须 ≤ SDK 版本；SDK 版本与 minos 都能用 workflow_dispatch 的入参覆盖，
+#      因为 clang 10 啃不啃得动某个版本的 SDK 头文件是经验问题，试一次就知道了
+#    · 产物断言用 python 解 Mach-O，不 grep 文本
+# =============================================================================
+
+name: linux-ios
+
+on:
+  workflow_dispatch:
+    inputs:
+      sdk_version:
+        description: "theos/sdks 里的 SDK 版本（15.6 / 14.5 / 13.7 …）"
+        default: "15.6"
+        required: true
+      min_os:
+        description: "LC_BUILD_VERSION 的 minos（必须 <= sdk_version）"
+        default: "15.0"
+        required: true
+  push:
+    branches: ["**"]
+    paths:
+      - "mb-host/host/**"
+      - "tools/make_app.py"
+      - ".github/workflows/linux-ios.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-ios-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TOOLCHAIN_URL: "https://github.com/sbingner/llvm-project/releases/download/v10.0.0-2/linux-ios-arm64e-clang-toolchain.tar.lzma"
+
+jobs:
+  build:
+    name: MBHost arm64 (linux cross-compile)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 环境自检
+        run: |
+          set -euo pipefail
+          uname -a
+          lsb_release -a || cat /etc/os-release
+          gcc --version | head -1 || true
+          python3 --version
+          df -h "$PWD" | tail -1
+
+      - name: 安装解压依赖
+        run: |
+          set -euo pipefail
+          # .tar.lzma 要 xz-utils；stripped SDK 里全是 .tbd 文本，不需要额外包
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xz-utils git curl
+          xz --version
+
+      - name: 下载交叉工具链（clang10 + ld64 + ldid）
+        run: |
+          set -euo pipefail
+          mkdir -p tc
+          curl -fL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 900 \
+               -o tc.tar.lzma "$TOOLCHAIN_URL"
+          ls -l tc.tar.lzma
+          tar --lzma -xf tc.tar.lzma -C tc
+          TC="$PWD/tc/ios-arm64e-clang-toolchain"
+          if [ ! -x "$TC/bin/clang" ]; then
+            echo "解压后没找到 clang，实际内容："
+            find tc -maxdepth 3 -type d | head -30
+            exit 1
+          fi
+          echo "TC=$TC" >> "$GITHUB_ENV"
+          ls "$TC/bin" | head -20
+          "$TC/bin/clang" --version | head -3
+          "$TC/bin/ld" -v 2>&1 | head -3 || true
+
+      - name: 下载 iPhoneOS SDK（theos/sdks，stripped 头文件 + .tbd 存根）
+        run: |
+          set -euo pipefail
+          SDKVER="${{ inputs.sdk_version || '15.6' }}"
+          # 只取需要的那个目录：sparse-checkout 避免拉 AppleTVOS 之类无关的 SDK
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git sdks
+          ( cd sdks && git sparse-checkout set "iPhoneOS${SDKVER}.sdk" )
+          SDK="$PWD/sdks/iPhoneOS${SDKVER}.sdk"
+          if [ ! -d "$SDK/System/Library/Frameworks/UIKit.framework" ]; then
+            echo "SDK $SDKVER 不完整，sdks 目录里实际有："
+            ls sdks
+            exit 1
+          fi
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+          echo "SDKVER=$SDKVER" >> "$GITHUB_ENV"
+          echo "MINOS=${{ inputs.min_os || '15.0' }}" >> "$GITHUB_ENV"
+          du -sh "$SDK"
+          ls "$SDK/System/Library/Frameworks/UIKit.framework" | head
+
+      - name: 编译（4 个 .m）
+        run: |
+          set -euo pipefail
+          export PATH="$TC/bin:$PATH"
+          export LD_LIBRARY_PATH="$TC/lib:${LD_LIBRARY_PATH:-}"
+          cd mb-host/host
+          mkdir -p objs
+          # 与 tools/build_on_server.py 里那套参数一致：arm64 + ARC + blocks
+          for f in main.m MBAppDelegate.m MBHostHook.m MBLoader.m; do
+            echo "---- $f"
+            clang -isysroot "$SDK" \
+              --target=arm64-apple-ios"${MINOS}" \
+              -fobjc-arc -fblocks -O2 -g0 \
+              -Wno-deprecated-declarations -Wno-unused-parameter \
+              -c "$f" -o "objs/${f%.m}.o"
+            ls -l "objs/${f%.m}.o"
+          done
+
+      - name: 链接成可执行文件
+        run: |
+          set -euo pipefail
+          export PATH="$TC/bin:$PATH"
+          export LD_LIBRARY_PATH="$TC/lib:${LD_LIBRARY_PATH:-}"
+          cd mb-host/host
+          ld -arch arm64 -syslibroot "$SDK" \
+             -platform_version ios "$MINOS" "$SDKVER" \
+             -o MBHost -e _main objs/*.o \
+             -framework UIKit -framework Foundation \
+             -lobjc -lSystem \
+             -rpath @executable_path/Frameworks
+          ls -l MBHost
+          file MBHost || true
+
+      - name: 拼 .app（补 xcodebuild 会补的那几个 plist 键）
+        run: |
+          set -euo pipefail
+          python3 tools/make_app.py \
+            --bin mb-host/host/MBHost \
+            --plist mb-host/host/Info.plist \
+            --out out/MBHost.app \
+            --executable MBHost \
+            --bundle-id com.mb.host \
+            --min-os "$MINOS" \
+            --sdk-version "$SDKVER"
+
+      - name: ad-hoc 签名（占位，用户会用自己的 p12 重签）
+        run: |
+          set -euo pipefail
+          export PATH="$TC/bin:$PATH"
+          export LD_LIBRARY_PATH="$TC/lib:${LD_LIBRARY_PATH:-}"
+          BIN=out/MBHost.app/MBHost
+          if [ -x "$TC/bin/ldid" ]; then
+            # 不加 entitlements：宿主真正的 entitlements 由用户的描述文件决定
+            "$TC/bin/ldid" -S "$BIN" && echo "ldid 签上了" || echo "[warn] ldid 失败（不影响后续重签）"
+          else
+            echo "[warn] 工具链里没有 ldid，跳过"
+          fi
+
+      - name: 产物断言（Mach-O 逐字段，不 grep 文本）
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import struct, os, sys, plistlib
+          bin_path = "out/MBHost.app/MBHost"
+          data = open(bin_path, "rb").read()
+          magic, cputype, cpusub, filetype, ncmds, sizeofcmds = struct.unpack_from("<6I", data, 0)
+          name = {2: "MH_EXECUTE", 6: "MH_DYLIB"}.get(filetype, str(filetype))
+          print("magic   = %#x  (want 0xfeedfacf)" % magic)
+          print("cputype = %#x  (want 0x100000c = arm64)" % cputype)
+          print("filetype= %d    (%s)" % (filetype, name))
+          print("ncmds   = %d" % ncmds)
+          o = 32
+          cmds = {}
+          platform = None
+          minos = None
+          rpaths = []
+          for _ in range(ncmds):
+              cmd, cs = struct.unpack_from("<II", data, o)
+              if cmd == 0x80000028:        # LC_MAIN
+                  cmds["LC_MAIN"] = struct.unpack_from("<Q", data, o + 8)[0]
+              elif cmd == 0x32:            # LC_BUILD_VERSION
+                  platform = struct.unpack_from("<I", data, o + 8)[0]
+                  minos_raw = struct.unpack_from("<I", data, o + 12)[0]
+                  minos = "%d.%d.%d" % (minos_raw >> 16, (minos_raw >> 8) & 0xFF, minos_raw & 0xFF)
+              elif cmd == 0x8000001c:      # LC_RPATH
+                  off = struct.unpack_from("<I", data, o + 8)[0]
+                  rpaths.append(data[o + off:data.index(b"\0", o + off)].decode())
+              o += cs
+          print("LC_MAIN entryoff = %s" % (hex(cmds["LC_MAIN"]) if "LC_MAIN" in cmds else "缺失"))
+          print("LC_BUILD_VERSION platform = %s (want 2 = iOS)" % platform)
+          print("             minos    = %s" % minos)
+          print("LC_RPATH = %s" % rpaths)
+          errs = []
+          if magic != 0xfeedfacf: errs.append("magic 不是 MH_MAGIC_64")
+          if cputype != 0x100000c: errs.append("cputype 不是 arm64")
+          if filetype != 2: errs.append("filetype 不是 MH_EXECUTE")
+          if "LC_MAIN" not in cmds: errs.append("缺 LC_MAIN")
+          if platform != 2: errs.append("LC_BUILD_VERSION.platform 不是 iOS(2)")
+          if "@executable_path/Frameworks" not in rpaths: errs.append("缺 @executable_path/Frameworks 的 LC_RPATH")
+          info = plistlib.load(open("out/MBHost.app/Info.plist", "rb"))
+          print("Info.plist CFBundleExecutable = %s" % info.get("CFBundleExecutable"))
+          print("           MinimumOSVersion   = %s" % info.get("MinimumOSVersion"))
+          if info.get("CFBundleExecutable") != "MBHost": errs.append("CFBundleExecutable 与二进制名不一致")
+          if not os.access(bin_path, os.X_OK): errs.append("二进制没有可执行位")
+          if errs:
+              print("ASSERT FAILED: " + "; ".join(errs)); sys.exit(1)
+          print("ASSERT OK")
+          PY
+
+      - name: 打包成 zip（保住可执行位）
+        run: |
+          set -euo pipefail
+          ( cd out && zip -qry MBHost-linux.zip MBHost.app )
+          ls -l out/MBHost-linux.zip
+          unzip -l out/MBHost-linux.zip
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MBHost-linux-${{ inputs.sdk_version || '15.6' }}
+          path: |
+            out/MBHost-linux.zip
+            out/MBHost.app
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: 汇总
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          echo "job.status = $JOB_STATUS"
+          ls -lR out 2>/dev/null | head -20 || true
