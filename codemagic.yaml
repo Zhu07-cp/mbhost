@@ -1,0 +1,232 @@
+# =============================================================================
+#  codemagic.yaml —— 在 Codemagic 的 macOS M2 机器上真编一遍 MBHost 宿主
+#
+#  为什么需要它：这台开发机是 Windows，没有 Xcode / iPhoneOS SDK，连语法都验不了；
+#  GitHub Actions 那条 ci.yml 在本账号上拿不到 macOS runner（0 秒 cancelled，或排队
+#  15 分钟后 cancelled、0 steps），所以换一条能真分到机器的通道。
+#
+#  Codemagic 免费层（个人账号）：
+#    · 每月 500 分钟 macOS M2（月初重置）
+#    · 单次构建上限 120 分钟 —— max_build_duration 最大值就是 120，写多了会被拒
+#    · 1 并发
+#    · 产物保留 30 天（过期就得重跑）
+#    · 机型：mac_mini_m2 是唯一对个人账号开放的 macOS 机型
+#        mac_mini_m4 / linux_x2 / linux_x4 / windows_x2 都需要绑卡（billing enabled）
+#
+#  首次使用（只需一次）：
+#    1. 用 GitHub 账号登录 https://codemagic.io
+#    2. Add application → 选 GitHub → 勾 Zhu07-cp/mbhost
+#    3. 应用设置里点 Create webhook（不建 webhook 就只能手点 Start new build）
+#    4. 点 Start new build，workflow 里选 "MBHost iOS arm64 (unsigned)"
+#
+#  产物（build 页面 Artifacts）：
+#    · MBHost.app                  —— 未签名宿主，给 tools/assemble_ipa.py 用
+#    · MBHost-unsigned-app.zip     —— 同一个 .app 的 zip（下载更稳，保住权限位）
+#    · MBHost-shell-unsigned.ipa   —— 空壳 ipa（只有宿主、没有微信 payload），
+#                                     用来先验证「能不能装、能不能启动」，不是最终交付物
+#    · build.log                   —— xcodebuild 全量日志
+#
+#  交付链的终点不是这里：微信 payload 有 500MB，不进仓库也不进 CI。
+#  完整 ipa 在本地组装：
+#    python tools/assemble_ipa.py --host MBHost.app --guest 微信.ipa -o MBHost-unsigned.ipa
+#  然后用你自己的 p12 签名（Sideloadly / zsign / SideStore 都行）。
+# =============================================================================
+
+workflows:
+  mbhost-ios:
+    name: MBHost iOS arm64 (unsigned)
+    instance_type: mac_mini_m2
+    # 1..120。编一个几百 KB 的宿主用不到 10 分钟，给 60 分钟是留给「镜像预检慢」的余量。
+    max_build_duration: 60
+
+    environment:
+      # xcode: latest 就是镜像默认那一版，不钉死版本号 —— 钉死一个镜像上不存在的
+      # 版本会让构建在 Preparing build machine 阶段直接失败，而且报错很难懂。
+      xcode: latest
+      vars:
+        XCODEGEN_VERSION: "2.42.0"
+        APP_REL: "build/Build/Products/Release-iphoneos/MBHost.app"
+
+    triggering:
+      # 没有 webhook 时这个段是空的（只能手动点），建了 webhook 就会跟着 push 跑。
+      events:
+        - push
+      branch_patterns:
+        - pattern: "*"
+          include: true
+          source: true
+      tag_patterns:
+        - pattern: "*"
+          include: false
+      # 必须是 false，理由和 ci.yml 里那条一样：Mac 机器要排队，cancel 掉排队中的
+      # 构建，等于每次 push 都把自己前面那个顶掉，永远排不到机器。
+      cancel_previous_builds: false
+
+    scripts:
+      # ------------------------------------------------------------------
+      # 1. 环境自检：先证明这台机器到底是 macOS 几、Xcode 几、SDK 几
+      # ------------------------------------------------------------------
+      - name: 打印工具链版本
+        script: |
+          set -euo pipefail
+          echo "CM_BUILD_DIR=${CM_BUILD_DIR:-<unset>}"
+          echo "HOME=$HOME"
+          sw_vers
+          uname -m
+          xcodebuild -version
+          echo "iPhoneOS SDK = $(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "SDK path     = $(xcrun --sdk iphoneos --show-sdk-path)"
+          python3 --version
+          # 磁盘余量：镜像偶尔只有十几 G，编完 500MB 的 payload 会不够
+          df -h "$HOME" || true
+
+      # ------------------------------------------------------------------
+      # 2. 安装 xcodegen：直接下 GitHub Releases 的 zip，不走 brew
+      #    brew install 在 CI 上经常 10 分钟起步（还会顺手升一堆 formula），
+      #    而这个 zip 只有 4.5MB，几秒就完。
+      #
+      #    安装位置固定成 $HOME/tools/xcodegen，不去动 /usr/local/bin（要 sudo），
+      #    也不往 PATH 里塞（每个 script 是独立 shell，export 传不到下一步）。
+      #    发现出来的二进制绝对路径写进 $HOME/xg-path，下一步直接读，结构一变也不怕。
+      #
+      #    注意：不要建软链。xcodegen 要按自身路径去找同级的 share/SettingPresets，
+      #    软链会让它按 argv[0] 找到错误的位置，然后报一个很莫名的错。
+      # ------------------------------------------------------------------
+      - name: 安装 xcodegen
+        script: |
+          set -euo pipefail
+          VER="${XCODEGEN_VERSION}"
+          URL="https://github.com/yonaskolb/XcodeGen/releases/download/${VER}/xcodegen.zip"
+          DEST="$HOME/tools/xcodegen"
+          rm -rf "$DEST"
+          mkdir -p "$DEST"
+          echo "GET $URL"
+          # -f 让 4xx/5xx 直接失败；--retry 扛网络抖动；--max-time 兜住卡死
+          curl -fL --retry 3 --retry-delay 3 --connect-timeout 20 --max-time 300 \
+               -o "$HOME/xcodegen.zip" "$URL"
+          ls -l "$HOME/xcodegen.zip"
+          unzip -q -o "$HOME/xcodegen.zip" -d "$DEST"
+          BIN="$(find "$DEST" -type f -name xcodegen | head -1)"
+          if [ -z "$BIN" ]; then
+            echo "xcodegen.zip 解压后找不到可执行文件，实际内容："
+            find "$DEST" -type f | head -50
+            exit 1
+          fi
+          chmod +x "$BIN"
+          "$BIN" --version
+          printf '%s\n' "$BIN" > "$HOME/xg-path"
+          echo "xcodegen = $BIN"
+
+      # ------------------------------------------------------------------
+      # 3. 生成工程
+      #    project.yml 里故意没用 xcodegen 的 info: 键（那个键会重写 Info.plist），
+      #    所以这里生成的工程只带 settings，plist 仍然是源码里那份唯一真源。
+      # ------------------------------------------------------------------
+      - name: xcodegen generate
+        script: |
+          set -euo pipefail
+          XG="$(cat "$HOME/xg-path")"
+          cd "${CM_BUILD_DIR:-$(pwd)}/mb-host"
+          "$XG" generate
+          test -d MBHost.xcodeproj || { echo "没生成 MBHost.xcodeproj"; exit 1; }
+          xcodebuild -project MBHost.xcodeproj -list
+
+      # ------------------------------------------------------------------
+      # 4. 编译：Release / iphoneos / arm64 / 不签名
+      #    不签名是刻意的：CI 上没有证书，而且交付链要的是「未签名 .app」，
+      #    签名留给使用者自己的 p12。CODE_SIGN_IDENTITY="" 是防 Xcode 去找证书。
+      #    pipefail + tee：既留全量日志，又把 xcodebuild 的失败码传出去。
+      # ------------------------------------------------------------------
+      - name: xcodebuild build
+        script: |
+          set -euo pipefail
+          cd "${CM_BUILD_DIR:-$(pwd)}/mb-host"
+          xcodebuild -project MBHost.xcodeproj -scheme MBHost -configuration Release \
+            -sdk iphoneos -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            -derivedDataPath build build 2>&1 | tee build.log
+          echo "---- 日志统计 ----"
+          echo "error   行数: $(grep -c 'error:'   build.log || true)"
+          echo "warning 行数: $(grep -c 'warning:' build.log || true)"
+
+      # ------------------------------------------------------------------
+      # 5. 产物断言：读真实 Mach-O，不信 xcodebuild 的退出码
+      #    三条都是踩过的坑：不是 arm64（编成了 x86_64 模拟器版）、被误改成 DYLIB
+      #    （改造器跑在宿主上了）、缺 LC_MAIN（入口被改坏）。
+      # ------------------------------------------------------------------
+      - name: 产物断言（存在 / arm64 / MH_EXECUTE / LC_MAIN）
+        script: |
+          set -euo pipefail
+          cd "${CM_BUILD_DIR:-$(pwd)}/mb-host"
+          APP="$(pwd)/$APP_REL"
+          BIN="$APP/MBHost"
+          if [ ! -f "$BIN" ]; then
+            echo "找不到产物 $BIN，实际布局："
+            find build/Build/Products -type f 2>/dev/null | head -60 || true
+            exit 1
+          fi
+          ls -l "$BIN"
+
+          echo "---- lipo -info ----"
+          lipo -info "$BIN" | tee /tmp/lipo.txt
+          grep -q arm64 /tmp/lipo.txt || { echo "产物不含 arm64"; exit 1; }
+
+          echo "---- otool -hv（必须是 EXECUTE）----"
+          otool -hv "$BIN" | tee /tmp/hv.txt
+          grep -q 'EXECUTE' /tmp/hv.txt || { echo "产物不是 MH_EXECUTE"; exit 1; }
+
+          echo "---- otool -l（必须有 LC_MAIN）----"
+          otool -l "$BIN" | grep -E 'LC_MAIN' | head -10 || true
+          otool -l "$BIN" | grep -q 'LC_MAIN' || { echo "产物缺少 LC_MAIN"; exit 1; }
+
+          echo "---- 包内容 ----"
+          ls -la "$APP"
+
+      # ------------------------------------------------------------------
+      # 6. 改造器自检（纯 Python，和 Windows 上跑的同一份）
+      #    接在编译之后，作用是保证 mb_pack.py 没在别的分支上被改坏 ——
+      #    它一旦改坏，产物是「看起来能装、装上一启动就崩」，比编不过更难查。
+      # ------------------------------------------------------------------
+      - name: 改造器自检
+        script: |
+          set -euo pipefail
+          cd "${CM_BUILD_DIR:-$(pwd)}"
+          bash tests/selftest.sh
+
+      # ------------------------------------------------------------------
+      # 7. 打包
+      #    · ditto 而不是 zip：ditto 保留符号链接/权限位/xattr，zip 不保
+      #    · 空壳 ipa 只是烟雾测试用（装上去应该能启动、然后弹「找不到 payload」），
+      #      用来先验证「你的证书能不能签下来、这台设备能不能跑起来」，
+      #      完整 ipa 还得本地把 500MB payload 合进去
+      #    这一步失败不许影响前面的正经产物，所以每段都 || 兜住。
+      # ------------------------------------------------------------------
+      - name: 打包（app.zip + 空壳 ipa）
+        script: |
+          set -euo pipefail
+          cd "${CM_BUILD_DIR:-$(pwd)}/mb-host"
+          APP="$(pwd)/$APP_REL"
+
+          echo "---- MBHost-unsigned-app.zip ----"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "MBHost-unsigned-app.zip" || true
+          ls -l MBHost-unsigned-app.zip 2>/dev/null || echo "（zip 没生成，不影响 MBHost.app）"
+
+          echo "---- MBHost-shell-unsigned.ipa（只含宿主，无 payload）----"
+          STAGE="$HOME/shell-ipa"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/Payload"
+          ditto "$APP" "$STAGE/Payload/MBHost.app" || true
+          if [ -d "$STAGE/Payload/MBHost.app" ]; then
+            ( cd "$STAGE" && zip -qry "$OLDPWD/MBHost-shell-unsigned.ipa" Payload ) || true
+            ls -l MBHost-shell-unsigned.ipa 2>/dev/null || true
+            echo "（空壳 ipa 仅供签名/启动烟雾测试；完整 ipa 见 tools/assemble_ipa.py）"
+          else
+            echo "（空壳 ipa 跳过）"
+          fi
+
+    artifacts:
+      # .app 目录 Codemagic 会自己压成 zip 展示；显式再给一份 ditto zip 是下载更稳
+      - mb-host/build/Build/Products/Release-iphoneos/MBHost.app
+      - mb-host/MBHost-unsigned-app.zip
+      - mb-host/MBHost-shell-unsigned.ipa
+      - mb-host/build.log
