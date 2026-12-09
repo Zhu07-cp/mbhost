@@ -1,0 +1,42 @@
+name: diag
+
+# 诊断用：判断 runner 不可用是「macOS 配额」还是「Actions 整体不可用」。
+# 三个 job 同一次运行，谁绿谁红一眼看出可用性边界。
+on:
+  push:
+    paths:
+      - ".github/workflows/diag.yml"
+  workflow_dispatch:
+
+jobs:
+  linux:
+    name: linux runner
+    runs-on: ubuntu-latest
+    steps:
+      - name: probe
+        run: |
+          echo "LINUX OK"
+          uname -a
+          python3 --version
+
+  macos14:
+    name: macos-14 runner
+    runs-on: macos-14
+    steps:
+      - name: probe
+        run: |
+          echo "MACOS14 OK"
+          sw_vers
+          uname -m
+          xcodebuild -version || true
+
+  macos15:
+    name: macos-15 runner
+    runs-on: macos-15
+    steps:
+      - name: probe
+        run: |
+          echo "MACOS15 OK"
+          sw_vers
+          uname -m
+          xcodebuild -version || true
