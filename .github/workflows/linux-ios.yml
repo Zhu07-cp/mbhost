@@ -198,14 +198,31 @@ jobs:
           export PATH="$TC/bin:$PATH"
           export LD_LIBRARY_PATH="$TC/lib:${LD_LIBRARY_PATH:-}"
           cd mb-host/host
-          ld -arch arm64 -syslibroot "$SDK" \
-             -platform_version ios "$MINOS" "$SDKVER" \
-             -o MBHost -e _main objs/*.o \
-             -framework UIKit -framework Foundation \
-             -lobjc -lSystem \
-             -rpath @executable_path/Frameworks
+          # 这套工具链的 ld 对 `-arch` 的解析和 Apple 官方不一样：
+          # 直接写 -arch 会报 "unable to disambiguate: -arch (did you mean --arch ?)"。
+          # 所以按 --arch / -arch / 不带 arch（ld 会从 .o 推）三种写法依次试，
+          # 谁能过用谁，并把用的哪一种写进日志。
+          COMMON=(-syslibroot "$SDK"
+                  -platform_version ios "$MINOS" "$SDKVER"
+                  -o MBHost -e _main objs/main.o objs/MBAppDelegate.o objs/MBHostHook.o objs/MBLoader.o
+                  -framework UIKit -framework Foundation
+                  -lobjc -lSystem
+                  -rpath @executable_path/Frameworks)
+          ok=0
+          for variant in "--arch arm64" "-arch arm64" ""; do
+            echo "---- ld $variant ..."
+            if ld $variant "${COMMON[@]}"; then ok=1; echo "OK 用写法: ld ${variant:-<不带 arch>}"; break; fi
+            echo "   ^ 这种写法不行，换下一种"
+          done
+          if [ "$ok" -ne 1 ]; then echo "三种写法都失败"; exit 1; fi
           ls -l MBHost
           file MBHost || true
+          python3 - <<'PY'
+          import struct
+          d=open("MBHost","rb").read(32)
+          magic,cputype,_,filetype,ncmds,_=struct.unpack_from("<6I",d,0)
+          print("quick check: magic=%#x cputype=%#x filetype=%d ncmds=%d"%(magic,cputype,filetype,ncmds))
+          PY
 
       - name: 拼 .app（补 xcodebuild 会补的那几个 plist 键）
         run: |
