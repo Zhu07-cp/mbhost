@@ -108,7 +108,9 @@ jobs:
       - name: 下载交叉工具链（clang10 + ld64 + ldid）
         run: |
           # 整段输出同时写进 $RUNNER_TEMP/tc.log，最后一步会把它贴到 commit comment 上
-          exec > >(tee "$RUNNER_TEMP/${GITHUB_JOB:-job}.log") 2>&1
+          LOGFILE="$RUNNER_TEMP/${GITHUB_JOB:-build}.log"
+          echo "LOGFILE=$LOGFILE" >> "$GITHUB_ENV"
+          exec > >(tee "$LOGFILE") 2>&1
           set -euo pipefail
           mkdir -p tc
           echo "GET $TOOLCHAIN_URL"
@@ -172,6 +174,7 @@ jobs:
 
       - name: 编译（4 个 .m）
         run: |
+          exec > >(tee -a "$LOGFILE") 2>&1
           set -euo pipefail
           export PATH="$TC/bin:$PATH"
           export LD_LIBRARY_PATH="$TC/lib:${LD_LIBRARY_PATH:-}"
@@ -190,6 +193,7 @@ jobs:
 
       - name: 链接成可执行文件
         run: |
+          exec > >(tee -a "$LOGFILE") 2>&1
           set -euo pipefail
           export PATH="$TC/bin:$PATH"
           export LD_LIBRARY_PATH="$TC/lib:${LD_LIBRARY_PATH:-}"
@@ -205,6 +209,7 @@ jobs:
 
       - name: 拼 .app（补 xcodebuild 会补的那几个 plist 键）
         run: |
+          exec > >(tee -a "$LOGFILE") 2>&1
           set -euo pipefail
           python3 tools/make_app.py \
             --bin mb-host/host/MBHost \
