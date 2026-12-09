@@ -80,8 +80,26 @@ jobs:
           set -euo pipefail
           # .tar.lzma 要 xz-utils；stripped SDK 里全是 .tbd 文本，不需要额外包
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends xz-utils git curl
+          sudo apt-get install -y --no-install-recommends xz-utils git curl file
           xz --version
+
+          # 这套工具链是 2020 年在 Ubuntu 18/20 上编的，动态链接的是 libtinfo.so.5，
+          # 而 Ubuntu 24.04 只有 libtinfo.so.6 —— 直接跑会报
+          #   "error while loading shared libraries: libtinfo.so.5"
+          # 处理办法：先试官方旧包（多半 404，24.04 源里没有），失败就给出兼容名。
+          # clang 只用 libtinfo 做终端能力查询，不参与代码生成，ABI 差异不影响产出。
+          sudo apt-get install -y --no-install-recommends libtinfo5 2>/dev/null || echo "libtinfo5 不在源里，改用兼容链接"
+          for lib in libtinfo libncurses libncursesw; do
+            for d in /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu; do
+              if [ -e "$d/${lib}.so.6" ] && [ ! -e "$d/${lib}.so.5" ]; then
+                sudo ln -sf "$d/${lib}.so.6" "$d/${lib}.so.5"
+                echo "  $d/${lib}.so.5 -> ${lib}.so.6"
+              fi
+            done
+          done
+          sudo ldconfig
+          ls -l /usr/lib/x86_64-linux-gnu/libtinfo.so.* || true
+          ldconfig -p | grep -E "libtinfo|libncurses" | head -6
 
       - name: 下载交叉工具链（clang10 + ld64 + ldid）
         run: |
@@ -122,7 +140,12 @@ jobs:
           TC="${BIN%/bin/clang}"
           echo "TC=$TC" >> "$GITHUB_ENV"
           ls "$TC/bin" | head -20
+          export LD_LIBRARY_PATH="$TC/lib:${LD_LIBRARY_PATH:-}"
+          echo "---- ldd clang（缺哪个库这里一眼看见）"
+          ldd "$TC/bin/clang" 2>&1 | grep -i "not found" || echo "  没有缺失的库"
           "$TC/bin/clang" --version | head -3
+          "$TC/bin/ld" -v 2>&1 | head -2 || true
+          "$TC/bin/ldid" -h 2>&1 | head -2 || true
 
       - name: 下载 iPhoneOS SDK（theos/sdks，stripped 头文件 + .tbd 存根）
         run: |
