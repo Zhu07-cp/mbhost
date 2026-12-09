@@ -397,6 +397,51 @@ jobs:
           print("asset url:", json.loads(r.read())["browser_download_url"])
           PY2
 
+      # 有些网络环境连 release 资产的下载域（release-assets.githubusercontent.com）
+      # 都打不通，但 api.github.com 一直是通的。所以再把 zip 塞进一个**单提交分支**
+      # build-out：contents API 会把内容内联成 base64 返回，不需要走任何 CDN 重定向。
+      # 每次强制把这条分支指向新的单提交，历史不会增长。
+      - name: 把产物推到 build-out 分支（contents API 可取）
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [ -f out/MBHost-linux.zip ] || { echo "没有 zip，跳过"; exit 0; }
+          python3 - <<'PY2'
+          import base64, json, os, urllib.request, urllib.error
+          slug = os.environ["GH_SLUG"]; tok = os.environ["GH_TOKEN"]
+          path = "dist/linux/MBHost-linux.zip"
+          data = open("out/MBHost-linux.zip", "rb").read()
+          def api(method, p, body=None):
+              req = urllib.request.Request(
+                  "https://api.github.com" + p, method=method,
+                  data=json.dumps(body).encode() if body is not None else None,
+                  headers={"Authorization": "Bearer " + tok,
+                           "Accept": "application/vnd.github+json",
+                           "Content-Type": "application/json",
+                           "User-Agent": "linux-ios-ci"})
+              return json.load(urllib.request.urlopen(req, timeout=180))
+          blob = api("POST", "/repos/%s/git/blobs" % slug,
+                     {"content": base64.b64encode(data).decode(), "encoding": "base64"})
+          tree = api("POST", "/repos/%s/git/trees" % slug,
+                     {"tree": [{"path": path, "mode": "100644", "type": "blob", "sha": blob["sha"]}]})
+          commit = api("POST", "/repos/%s/git/commits" % slug,
+                       {"message": "build: MBHost.app (linux cross-compile, %s)" % os.environ.get("GITHUB_SHA", "")[:8],
+                        "tree": tree["sha"], "parents": []})
+          try:
+              api("PATCH", "/repos/%s/git/refs/heads/build-out" % slug,
+                  {"sha": commit["sha"], "force": True})
+          except urllib.error.HTTPError as e:
+              if e.code != 404:
+                  raise
+              api("POST", "/repos/%s/git/refs" % slug,
+                  {"ref": "refs/heads/build-out", "sha": commit["sha"]})
+          print("build-out ->", commit["sha"][:8], len(data), "bytes")
+          PY2
+
       - name: 汇总
         if: always()
         env:
