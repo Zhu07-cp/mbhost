@@ -24,6 +24,11 @@ extern NSString *MBGuestDelegate;
 /// guest 的沙盒根（= NSHomeDirectory 对 guest 的返回值），nil 表示不隔离
 extern NSString *MBGuestHome;
 
+/// **宿主** app bundle 的路径。必须在 +[NSBundle mainBundle] 被接管**之前**抓下来：
+/// 接管之后 mainBundle 返回的是 guest 的 bundle，任何"找宿主自己的 Frameworks/"
+/// 代码都不能再依赖它。
+extern NSString *MBHostBundlePath;
+
 /// 在 main() 里、第一次 UIApplicationMain 之前调一次（内部 dispatch_once 防重入）
 void MBHostInstall(void);
 

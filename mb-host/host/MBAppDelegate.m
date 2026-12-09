@@ -92,9 +92,14 @@ static UIWindow *gMBFatalWindow = nil;
 - (NSString *)prepareGuestAppInHome:(NSString *)home {
     NSFileManager *fm = [NSFileManager defaultManager];
 
-    // 此刻 MBGuestBundle() 还是 nil，+[NSBundle mainBundle] 被接管后仍返回宿主 bundle，
-    // 所以这里拿到的一定是宿主自己的路径
-    NSString *payload = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"WeChatPayload"];
+    // 必须用 MBHostBundlePath：+[NSBundle mainBundle] 已被接管成 guest 的 bundle，
+    // 用它拼 WeChatPayload 会拼到 guest 沙盒里去
+    NSString *hostBundle = MBHostBundlePath;
+    if (hostBundle.length == 0) {
+        os_log_error(OS_LOG_DEFAULT, "[MB] MBHostBundlePath 为空，退回 mainBundle（可能已被接管）");
+        hostBundle = [[NSBundle mainBundle] bundlePath];
+    }
+    NSString *payload = [hostBundle stringByAppendingPathComponent:@"WeChatPayload"];
     NSString *guestName = nil;
     for (NSString *entry in [fm contentsOfDirectoryAtPath:payload error:NULL]) {
         BOOL isDir = NO;

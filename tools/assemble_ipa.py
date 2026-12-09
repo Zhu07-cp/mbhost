@@ -82,6 +82,49 @@ def add_tree(zf, src_root, arc_prefix=""):
 
 # ---------------------------------------------------------------- 组装
 
+def make_stub_exec(path):
+    """造一个 16KB 的最小 arm64 Mach-O 当 guest bundle 的 CFBundleExecutable。
+
+    为什么需要：签名工具（zsign 及其它实现）会遍历包里每个 *.app，读它的
+    CFBundleExecutable，再打开同名文件解析 Mach-O —— 找不到就整次签名失败。
+    但我们的 payload 目录故意只有资源（主二进制已经被搬去宿主的 Frameworks/
+    成了 WeChat.dylib），所以必须塞一个能解析的壳。
+
+    名字故意叫 WeChatStub 而不是 WeChat：
+      MBLoader 的兜底链是「宿主 Frameworks/<name>.dylib」→「guest/<name>」，
+      如果这里叫 WeChat，某些布局下会把 stub 当真正的 guest 二进制 dlopen 进去。
+    """
+    MH_MAGIC_64, CPU_ARM64, MH_EXECUTE = 0xFEEDFACF, 0x0100000C, 2
+    LC_SEGMENT_64, LC_MAIN, LC_UUID = 0x19, 0x80000028, 0x1B
+
+    def seg(name, vmaddr, vmsize, fileoff, filesize, maxprot=5, initprot=5):
+        b = (LC_SEGMENT_64).to_bytes(4, "little") + (72).to_bytes(4, "little")
+        b += name.encode().ljust(16, b"\0")
+        b += vmaddr.to_bytes(8, "little") + vmsize.to_bytes(8, "little")
+        b += fileoff.to_bytes(8, "little") + filesize.to_bytes(8, "little")
+        b += maxprot.to_bytes(4, "little", signed=True) + initprot.to_bytes(4, "little", signed=True)
+        b += (0).to_bytes(4, "little") * 2
+        return b
+
+    cmds = b"".join([
+        seg("__PAGEZERO", 0, 0x100000000, 0, 0),
+        seg("__TEXT", 0x100000000, 0x4000, 0, 0x4000),
+        seg("__LINKEDIT", 0x100004000, 0x4000, 0x4000, 0x400),
+        LC_MAIN.to_bytes(4, "little") + (24).to_bytes(4, "little")
+        + (0x3F00).to_bytes(8, "little") + (0).to_bytes(8, "little"),
+        LC_UUID.to_bytes(4, "little") + (24).to_bytes(4, "little") + b"\x11" * 16,
+    ])
+    hdr = (MH_MAGIC_64.to_bytes(4, "little") + CPU_ARM64.to_bytes(4, "little")
+           + (0).to_bytes(4, "little") + MH_EXECUTE.to_bytes(4, "little")
+           + (5).to_bytes(4, "little") + len(cmds).to_bytes(4, "little")
+           + (0x00200085).to_bytes(4, "little") + (0).to_bytes(4, "little"))
+    blob = hdr + cmds
+    blob += b"\0" * (0x4000 - len(blob))
+    with open(path, "wb") as f:
+        f.write(blob)
+    os.chmod(path, 0o755)
+
+
 def restore_code_signature_dataoff(dylib_path):
     """把 LC_CODE_SIGNATURE.dataoff 恢复成改造前的值。
 
@@ -209,6 +252,22 @@ def assemble(host_app, guest_ipa, out_ipa, bundle_id):
                     shutil.copy2(s, d, follow_symlinks=False)
                 n += 1
             log("      搬了 %d 项" % n)
+
+            # 签名工具要求 CFBundleExecutable 指向的文件真实存在，
+            # 而这里只有资源 —— 塞一个 16KB 的壳，并把 Info.plist 指过去
+            stub_name = "WeChatStub"
+            make_stub_exec(os.path.join(res_dst, stub_name))
+            guest_plist = os.path.join(res_dst, "Info.plist")
+            if os.path.exists(guest_plist):
+                with open(guest_plist, "rb") as f:
+                    gi = plistlib.load(f)
+                old_exec = gi.get("CFBundleExecutable")
+                gi["CFBundleExecutable"] = stub_name
+                with open(guest_plist, "wb") as f:
+                    plistlib.dump(gi, f)
+                log("      CFBundleExecutable %s -> %s（16KB stub）" % (old_exec, stub_name))
+            else:
+                log("      [warn] payload 里没有 Info.plist，签名可能仍会失败")
 
             log("[3/4] framework -> 宿主 Frameworks/")
             fw_src = os.path.join(guest_app, "Frameworks")

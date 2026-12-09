@@ -35,6 +35,7 @@ BOOL MBHostDidLaunch        = NO;
 BOOL MBGuestEntryRunning    = NO;
 NSString *MBGuestDelegate   = nil;
 NSString *MBGuestHome       = nil;
+NSString *MBHostBundlePath  = nil;
 
 // 系统 framework 的运行时路径（iOS 上是固定值，全部在 dyld shared cache 里）
 #define MB_PATH_FOUNDATION "/System/Library/Frameworks/Foundation.framework/Foundation"
@@ -210,6 +211,12 @@ MB_INTERPOSE(MBSearchPath, NSSearchPathForDirectoriesInDomains);
 void MBHostInstall(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        // 第一件事：在接管 mainBundle **之前**把宿主 bundle 路径抓下来。
+        // 打包后的布局是 MBHost.app/Frameworks/WeChat.dylib，dylib 必须去宿主
+        // bundle 里找；而接管之后 +[NSBundle mainBundle] 返回的是 guest 的 bundle。
+        MBHostBundlePath = [[[NSBundle mainBundle] bundlePath] copy];
+        os_log(OS_LOG_DEFAULT, "[MB] host bundle = %{public}@", MBHostBundlePath);
+
         // ObjC 层：+[NSBundle mainBundle] 是「类方法」，必须 class_getClassMethod。
         // 用 class_getInstanceMethod 会拿到 NULL，method_setImplementation(NULL, ...) 直接崩。
         Method method = class_getClassMethod([NSBundle class], @selector(mainBundle));
