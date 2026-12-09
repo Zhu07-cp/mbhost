@@ -8,7 +8,8 @@
 #  所以手机上刷一下 commit 页面就知道哪一行红了，不用非开一台 Mac。
 #
 #  关键取舍
-#    · runner = macos-14：自带 Xcode 15.x / iOS 17 SDK，arm64 机器，无需另装 Xcode
+#    · runner = macos-15：macos-14 已从 GitHub runner 镜像表下线（job 会在 0 秒内
+#      cancelled、不分机器），macos-15 是当前可选的最低 macOS 版本，自带 Xcode 16.x
 #    · xcodegen 不走 brew：macOS runner 上 brew install 常超过 10 分钟（还会升级
 #      一堆 formula），改成直接下 GitHub Releases 的 zip（~10MB，几秒完成）
 #    · 不加 -quiet：-quiet 会吞掉上下文，只剩一句 error，反而更难定位
@@ -41,7 +42,7 @@ env:
 jobs:
   build:
     name: MBHost iOS arm64 (unsigned)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 45
 
     steps:
@@ -154,7 +155,7 @@ jobs:
 
       # ---- 日志回传：无论成败都贴到 commit 上 -----------------------------
       # 正文压缩逻辑在 tests/ci_comment.py（可本地单测），这里只组 JSON + curl。
-      # 组 JSON 用 python3 而不是 jq：macos-14 镜像一般带 jq，但不能假设；
+      # 组 JSON 用 python3 而不是 jq：macos 镜像一般带 jq，但不能假设；
       # 这一步一炸日志就贴不回来，等于白跑。python3 在 runner 上是 xcodebuild
       # 的硬依赖（xcodebuild 自己就要它），所以零外部依赖只押 python3。
       - name: 回传日志到 commit comment
