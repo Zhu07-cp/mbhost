@@ -125,26 +125,39 @@ def make_stub_exec(path):
     os.chmod(path, 0o755)
 
 
-def restore_code_signature_dataoff(dylib_path):
-    """把 LC_CODE_SIGNATURE.dataoff 恢复成改造前的值。
+def restore_code_signature_dataoff(dylib_path, keep_datasize=False):
+    """把 LC_CODE_SIGNATURE 的 dataoff（可选 datasize）恢复成改造前的值，并打印段几何。
 
     为什么必须做：mb_pack 把 dataoff / datasize 都清成 0（为了作废旧签名），
     但签名工具拿 dataoff 当 codeLimit —— 0 会让 zsign 直接
     "Build SHA256 CodeDirectory failed"，整次签名失败。
-    正确姿势是 datasize 保持 0（旧签名作废）、dataoff 恢复原值（给出 codeLimit）。
-    原值就在 mb_pack 写的 sidecar JSON 的 changes[] 里。
+    所以 dataoff 必须恢复原值（给出 codeLimit）。
+
+    datasize 有两种处理，用 --sig-datasize 选：
+      · zero（默认）：datasize 保持 0，明确告诉签名工具「这里没有有效签名」。
+        签名工具会按需自己分配/扩段。
+      · keep：datasize 也恢复原值，即「整槽还原」。
+        实测微信 8.0.74 的原始槽是 12.5 MB（dataoff=0x1ea0edf0 datasize=0xc76e90），
+        且 __LINKEDIT.filesize 正好覆盖到文件末尾 —— 也就是说这个槽是现成的、
+        被 __LINKEDIT 合法覆盖的。用户的证书签出来的签名（SHA-256 页哈希 + CMS）
+        通常只有 1~2 MB，整槽还原后可以原地写，不必扩段。
+        适用于「签名工具报没有空间 / 扩段后 exec 阶段被拒」的情形。
+
+    原值来自 mb_pack 写的 sidecar JSON 的 changes[]。
     """
     sidecar = dylib_path + ".json"
     if not os.path.exists(sidecar):
-        log("      [warn] 没有 sidecar，跳过 dataoff 修正")
+        log("      [warn] 没有 sidecar，跳过 LC_CODE_SIGNATURE 修正")
         return
     with open(sidecar, encoding="utf-8") as f:
         meta = json.load(f)
-    before = None
+    before = before_size = None
     for ch in meta.get("changes", []):
-        if ch.get("field") == "LC_CODE_SIGNATURE.dataoff":
+        field = ch.get("field")
+        if field == "LC_CODE_SIGNATURE.dataoff":
             before = int(str(ch["before"]), 0)
-            break
+        elif field == "LC_CODE_SIGNATURE.datasize":
+            before_size = int(str(ch["before"]), 0)
     if not before:
         log("      [dataoff] 原始值就是 0，无需修正")
         return
@@ -157,23 +170,48 @@ def restore_code_signature_dataoff(dylib_path):
         sizeofcmds = int.from_bytes(head[20:24], "little")
         cmds = f.read(sizeofcmds)
         o = 0
+        cs_off = None
+        linkedit_end = None
         for _ in range(ncmds):
             if o + 8 > len(cmds):
                 break
             cmd = int.from_bytes(cmds[o:o + 4], "little")
             cs = int.from_bytes(cmds[o + 4:o + 8], "little")
             if cmd == 0x1D:                      # LC_CODE_SIGNATURE
-                f.seek(32 + o + 8)
-                f.write(before.to_bytes(4, "little"))
-                log("      [dataoff] 恢复成 0x%x（datasize 保持 0）" % before)
-                return
+                cs_off = o
+            elif cmd == 0x19 and cs >= 72:       # LC_SEGMENT_64
+                segname = cmds[o + 8:o + 24].rstrip(b"\0").decode("latin-1")
+                if segname == "__LINKEDIT":
+                    fileoff = int.from_bytes(cmds[o + 40:o + 48], "little")
+                    filesize = int.from_bytes(cmds[o + 48:o + 56], "little")
+                    linkedit_end = fileoff + filesize
             if cs < 8:
                 break
             o += cs
-    raise SystemExit("dylib 里找不到 LC_CODE_SIGNATURE，无法修正 dataoff")
+
+        if cs_off is None:
+            raise SystemExit("dylib 里找不到 LC_CODE_SIGNATURE，无法修正 dataoff")
+
+        f.seek(32 + cs_off + 8)
+        f.write(before.to_bytes(4, "little"))
+        if keep_datasize:
+            f.write((before_size or 0).to_bytes(4, "little"))
+            log("      [dataoff] 恢复成 0x%x，datasize 也还原成 0x%x（整槽还原）"
+                % (before, before_size or 0))
+        else:
+            log("      [dataoff] 恢复成 0x%x（datasize 保持 0）" % before)
+
+        size = os.path.getsize(dylib_path)
+        if linkedit_end is not None:
+            log("      [几何] 文件 %d 字节，__LINKEDIT 末端 0x%x，差 %d 字节；"
+                "原始签名槽 %d 字节 @0x%x"
+                % (size, linkedit_end, size - linkedit_end, before_size or 0, before))
+            if linkedit_end == size:
+                log("      [几何] __LINKEDIT 正好顶到文件末尾：签名工具要写新槽必须扩段，"
+                    "否则 exec 阶段会被拒（且不留任何日志）")
 
 
-def patch_guest_binary(guest_app_dir, guest_name, out_dylib):
+def patch_guest_binary(guest_app_dir, guest_name, out_dylib, keep_datasize=False):
     """调 mb_pack.py 把 guest 主二进制改成 MH_DYLIB。"""
     src = os.path.join(guest_app_dir, guest_name)
     if not os.path.isfile(src):
@@ -193,7 +231,7 @@ def patch_guest_binary(guest_app_dir, guest_name, out_dylib):
     if filetype != 6:
         raise SystemExit("改造后 filetype=%d，不是 MH_DYLIB(6)" % filetype)
     log("      filetype = 6 (MH_DYLIB)  OK")
-    restore_code_signature_dataoff(out_dylib)
+    restore_code_signature_dataoff(out_dylib, keep_datasize)
 
 
 def set_bundle_id(app_dir, bundle_id):
@@ -207,7 +245,7 @@ def set_bundle_id(app_dir, bundle_id):
     log("[4/4] CFBundleIdentifier %s -> %s" % (old, bundle_id))
 
 
-def assemble(host_app, guest_ipa, out_ipa, bundle_id):
+def assemble(host_app, guest_ipa, out_ipa, bundle_id, keep_datasize=False):
     work = tempfile.mkdtemp(prefix="assemble-")
     try:
         stage = os.path.join(work, "stage")
@@ -234,7 +272,7 @@ def assemble(host_app, guest_ipa, out_ipa, bundle_id):
             dylib_dir = os.path.join(work, "dylib")
             os.makedirs(dylib_dir, exist_ok=True)
             dylib = os.path.join(dylib_dir, guest_name + ".dylib")
-            patch_guest_binary(guest_app, guest_name, dylib)
+            patch_guest_binary(guest_app, guest_name, dylib, keep_datasize)
 
             log("[2/4] 资源 -> WeChatPayload/%s.app" % guest_name)
             res_dst = os.path.join(app_dir, "WeChatPayload", guest_name + ".app")
@@ -318,6 +356,10 @@ def main(argv=None):
     ap.add_argument("--guest", default=None, help="微信 ipa（不给就是空壳）")
     ap.add_argument("-o", "--out", required=True, help="输出 ipa")
     ap.add_argument("--bundle-id", default="com.mb.host")
+    ap.add_argument("--sig-datasize", choices=["zero", "keep"], default="zero",
+                    help="LC_CODE_SIGNATURE.datasize 怎么处理：zero=保持 0（默认，"
+                         "明确告诉签名工具这里无有效签名）；keep=还原原值（整槽还原，"
+                         "给签名工具一个现成的 12.5MB 槽，避免它扩 __LINKEDIT）")
     a = ap.parse_args(argv)
 
     if not os.path.isdir(a.host):
@@ -326,7 +368,8 @@ def main(argv=None):
     out = os.path.abspath(a.out)
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     t0 = time.time()
-    assemble(os.path.abspath(a.host), os.path.abspath(a.guest) if a.guest else None, out, a.bundle_id)
+    assemble(os.path.abspath(a.host), os.path.abspath(a.guest) if a.guest else None, out,
+             a.bundle_id, a.sig_datasize == "keep")
     log("")
     log("OUT %s  %.1f MB  (%ds)" % (out, os.path.getsize(out) / 1048576.0, time.time() - t0))
     log("未签名。用自己的 p12 签（先解开，再就地签 —— 别用 zsign 的 -o，")
