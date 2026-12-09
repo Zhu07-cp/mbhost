@@ -46,7 +46,8 @@ on:
       - ".github/workflows/linux-ios.yml"
 
 permissions:
-  contents: read
+  # commit comment 要 contents: write —— 这是唯一一条不依赖网页登录就能拿到的日志通道
+  contents: write
 
 concurrency:
   group: linux-ios-${{ github.ref }}
@@ -84,6 +85,8 @@ jobs:
 
       - name: 下载交叉工具链（clang10 + ld64 + ldid）
         run: |
+          # 整段输出同时写进 $RUNNER_TEMP/tc.log，最后一步会把它贴到 commit comment 上
+          exec > >(tee "$RUNNER_TEMP/${GITHUB_JOB:-job}.log") 2>&1
           set -euo pipefail
           mkdir -p tc
           echo "GET $TOOLCHAIN_URL"
@@ -273,3 +276,45 @@ jobs:
           set -euo pipefail
           echo "job.status = $JOB_STATUS"
           ls -lR out 2>/dev/null | head -20 || true
+
+      # 日志回传：Actions 的 logs 接口在部分账号上返回 401，网页又要登录，
+      # 所以把这一步的输出直接贴成 commit comment —— 这条通道只靠 GITHUB_TOKEN。
+      - name: 回传日志到 commit comment
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_SLUG: ${{ github.repository }}
+          GH_SHA: ${{ github.sha }}
+          JOB_STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          LOG="$RUNNER_TEMP/${GITHUB_JOB:-build}.log"
+          if [ ! -f "$LOG" ]; then
+            echo "没有采集到日志文件 $LOG"
+            printf 'linux-ios: %s\n%s\n(没有采集到日志)\n' "$JOB_STATUS" "$RUN_URL" > /tmp/body.txt
+          else
+            wc -c "$LOG"
+            { printf 'linux-ios: %s\n%s\n\n```\n' "$JOB_STATUS" "$RUN_URL"
+              tail -c 6000 "$LOG"
+              printf '\n```\n'; } > /tmp/body.txt
+          fi
+          python3 - "$GH_SLUG" "$GH_SHA" "$GH_TOKEN" /tmp/body.txt <<'PY'
+          import json, sys, urllib.request
+          slug, sha, tok, body_path = sys.argv[1:5]
+          body = open(body_path, encoding="utf-8", errors="replace").read()
+          req = urllib.request.Request(
+              "https://api.github.com/repos/%s/commits/%s/comments" % (slug, sha),
+              data=json.dumps({"body": body}).encode(),
+              headers={"Authorization": "Bearer " + tok,
+                       "Accept": "application/vnd.github+json",
+                       "Content-Type": "application/json",
+                       "User-Agent": "linux-ios-ci"},
+              method="POST")
+          try:
+              r = urllib.request.urlopen(req, timeout=60)
+              print("comment posted:", r.status)
+          except Exception as e:
+              print("comment failed:", type(e).__name__, e)
+          PY
