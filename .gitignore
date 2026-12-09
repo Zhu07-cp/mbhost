@@ -1,0 +1,32 @@
+# =============================================================================
+#  .gitignore —— CI 与本地 build.sh 共用的忽略表
+#
+#  核心原则：仓库里只放「源码 + 工程描述」，所有能由 xcodegen / xcodebuild /
+#  tests/selftest.sh 重新生成的东西都不入库。
+# =============================================================================
+
+# ---- xcodegen 生成的工程（project.yml 才是唯一真相）----
+mb-host/MBHost.xcodeproj/
+mb-host/*.xcodeproj/
+xcuserdata/
+*.xcuserstate
+
+# ---- 编译产物 ----
+mb-host/build/
+build/
+DerivedData/
+*.app/
+*.dSYM/
+*.ipa
+Payload/
+
+# ---- tests/selftest.sh 的中间产物 ----
+#   fake_exec / fake.dylib / fake2.dylib / fake.dylib.json 都是每次现场生成的
+tests/fake*
+
+# ---- 日志（build.log 由 CI 回传到 commit comment，不入库）----
+*.log
+
+# ---- 系统垃圾 ----
+.DS_Store
+Thumbs.db

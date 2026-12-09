@@ -1,0 +1,13 @@
+# CI 在 macOS/Linux 上跑，源码必须保持 LF。
+# Windows 上 core.autocrlf=true 会把 .sh 改成 CRLF，bash 执行会报 `$'\r': command not found`。
+* text=auto eol=lf
+
+*.sh    text eol=lf
+*.py    text eol=lf
+*.m     text eol=lf
+*.h     text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.plist text eol=lf
+*.entitlements text eol=lf
+*.md    text eol=lf

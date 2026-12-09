@@ -1,0 +1,46 @@
+name: MBHost
+options:
+  bundleIdPrefix: com.mb
+  deploymentTarget:
+    iOS: "15.0"   # 微信 8.0.74 的 MinimumOSVersion，宿主不能低于它
+  createIntermediateGroups: true
+
+targets:
+  MBHost:
+    type: application
+    platform: iOS
+    sources:
+      - path: host
+        excludes:
+          - "Info.plist"
+          - "MBHost.entitlements"
+    # 注意：这里故意不用 xcodegen 的 `info:` 键。那个键会在 generate 时
+    # 按 properties 重写 Info.plist，把 UIBackgroundModes 之类的键全冲掉。
+    # 直接指向源码里那份 plist，让它保持唯一真源。
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mb.host
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        INFOPLIST_FILE: host/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: host/MBHost.entitlements
+
+        # 签名：默认什么都不签（CI / 本机无证书都能编过）。
+        # 要装真机时 build.sh 会从命令行覆盖成 Automatic + DEVELOPMENT_TEAM。
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: ""
+        PROVISIONING_PROFILE_SPECIFIER: ""
+        DEVELOPMENT_TEAM: ""
+
+        # 宿主源码按 ARC 写（静态强引用窗、__bridge 等），必须显式打开
+        CLANG_ENABLE_OBJC_ARC: YES
+        CLANG_ENABLE_MODULES: YES
+
+        # 踩过的两个坑，别再加回来：
+        #  -Wl,-no_fixup_chains 只影响本工程链接出来的宿主二进制，管不到运行时
+        #   dlopen 的 guest dylib（那是 Apple 工具链产出的既有文件）；而且新一点的
+        #   ld 对这个选项的行为/告警不稳定，删掉最省事。
+        #  -fno-sanitize=all 语法是合法的（clang 的 "all" 组就是给它用的），但同样
+        #   只能关掉本工程代码的 sanitizer；宿主 Debug 默认就不开 sanitizer，
+        #   guest 的 500MB __TEXT 映射失败它一点忙都帮不上，留着纯噪音。
