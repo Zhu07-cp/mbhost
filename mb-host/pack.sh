@@ -1,20 +1,31 @@
 #!/bin/bash
-# pack.sh — 把一个原始 .ipa 变成可侧载的 MBHost 包
+# pack.sh — 把「本地编出来的 MBHost.app」和「微信 ipa」组装成可侧载的 ipa
 #
-#   ./pack.sh WeChat.ipa out.ipa
-#   ./pack.sh WeChat.ipa out.ipa --p12 cert.p12 --pass 123456 --prov a.mobileprovision
+#   ./pack.sh WeChat.ipa out.ipa                          # 只组装，不签名
+#   ./pack.sh WeChat.ipa out.ipa --p12 c.p12 --pass 123 --prov a.mobileprovision
+#   MB_HOSTAPP=/path/MBHost.app ./pack.sh WeChat.ipa out.ipa
 #
-# 做四件事：
-#   ① 微信主二进制 -> Frameworks/WeChat.dylib（filetype 2->6，__PAGEZERO 归零，抹旧签名）
-#   ② 微信的 Frameworks/* 全部搬到宿主 MBHost.app/Frameworks/
-#      —— 因为 WeChat.dylib 的 @rpath 是 @executable_path/Frameworks，
-#         而 @executable_path 指向的是宿主，不是 guest
-#   ③ 微信的资源目录搬到 MBHost.app/WeChatPayload/WeChat
-#   ④ 整个 bundle 重签
+# 组装逻辑本身在 tools/assemble_ipa.py（只用标准库，Windows 也能跑），
+# 这里只负责三件事：找宿主 app、调它、需要时调 zsign 签名。
+#
+# 为什么不在这个脚本里实现组装：之前有一份独立实现，和 tools/assemble_ipa.py
+# 分叉出四个 bug —— payload 目录少了 .app 后缀、不修 LC_CODE_SIGNATURE.dataoff、
+# 用 PlistBuddy 导致只能在 macOS 跑、payload 里没有 CFBundleExecutable 对应的文件
+# 让签名工具整次失败。现在只有一份实现，不会再分叉。
 set -euo pipefail
+# 先记下调用者的 cwd：脚本会 cd 到自己所在目录，之后再按相对路径找文件就会错位
+ORIG_PWD="$PWD"
 cd "$(dirname "$0")"
 
-SRC="${1:?usage: pack.sh <source.ipa> <out.ipa> [--p12 x --pass y --prov z]}"
+# 把相对路径按调用者的 cwd 解析，别按脚本目录
+abspath() {
+  case "$1" in
+    /*|[A-Za-z]:[\\/]*) printf '%s' "$1" ;;
+    *) printf '%s/%s' "$ORIG_PWD" "$1" ;;
+  esac
+}
+
+SRC="${1:?usage: pack.sh <source.ipa> <out.ipa> [--p12 x --pass y --prov z] [--id bundle.id]}"
 OUT="${2:?missing out.ipa}"
 shift 2
 
@@ -29,85 +40,60 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+SRC="$(abspath "$SRC")"
+OUT="$(abspath "$OUT")"
+[ -n "$P12" ]  && P12="$(abspath "$P12")"
+[ -n "$PROV" ] && PROV="$(abspath "$PROV")"
+
 TOOLS="$(cd ../tools && pwd)"
 HOSTAPP="${MB_HOSTAPP:-$(ls -d build/Build/Products/*-iphoneos/MBHost.app 2>/dev/null | head -1 || true)}"
-
-if [ -z "$HOSTAPP" ]; then
-  echo "先跑 ./build.sh 编出 MBHost.app"; exit 1
+if [ -z "$HOSTAPP" ] || [ ! -d "$HOSTAPP" ]; then
+  echo "找不到 MBHost.app。先跑 ./build.sh Release，或用 MB_HOSTAPP=... 指定" >&2
+  exit 1
 fi
 echo "HOST  $HOSTAPP"
 
-# ---------- ① 解原始 ipa ----------
-mkdir -p "$WORK/src"
-python -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$SRC" "$WORK/src"
-SRCAPPS="$(find "$WORK/src/Payload" -maxdepth 1 -name '*.app' | head -1)"
-[ -n "$SRCAPPS" ] || { echo "源 ipa 里没有 Payload/*.app"; exit 1; }
-GUESTNAME="$(basename "$SRCAPPS" .app)"
-echo "GUEST $SRCAPPS  ($GUESTNAME)"
-
-# ---------- ② 主二进制改造 ----------
-mkdir -p "$WORK/dylib"
-python "$TOOLS/mb_pack.py" "$SRCAPPS/$GUESTNAME" -o "$WORK/dylib/$GUESTNAME.dylib"
-
-# ---------- ③ 资源 + frameworks 就位 ----------
-APPDST="$WORK/out/MBHost.app"
-rm -rf "$WORK/out"; mkdir -p "$WORK/out"
-cp -R "$HOSTAPP" "$APPDST"
-
-# 微信资源（去掉主二进制、SC_Info、_CodeSignature，其余全带）
-mkdir -p "$APPDST/WeChatPayload/$GUESTNAME"
-(cd "$SRCAPPS" && ls -A) | while read -r f; do
-  case "$f" in
-    "$GUESTNAME"|SC_Info|_CodeSignature|Frameworks) continue;;   # Frameworks 单独搬到宿主
-  esac
-  cp -R "$SRCAPPS/$f" "$APPDST/WeChatPayload/$GUESTNAME/" 2>/dev/null || true
-done
-
-# guest 的 framework 必须落在宿主的 Frameworks/（@executable_path 指向宿主）
-mkdir -p "$APPDST/Frameworks"
-if [ -d "$SRCAPPS/Frameworks" ]; then
-  cp -R "$SRCAPPS/Frameworks/." "$APPDST/Frameworks/"
-fi
-cp "$WORK/dylib/$GUESTNAME.dylib" "$APPDST/Frameworks/$GUESTNAME.dylib"
-
-# 宿主自己的 Info.plist 里 bundle id 换成目标值
-/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$APPDST/Info.plist" 2>/dev/null || true
-
-echo
-echo "=== 产物结构 ==="
-du -sh "$APPDST" "$APPDST/Frameworks" "$APPDST/WeChatPayload" 2>/dev/null
-echo
-echo "=== dylib 头 ==="
-python -c "
-import sys,struct
-p=sys.argv[1]; b=open(p,'rb').read(32)
-print('filetype =', struct.unpack_from('<I',b,12)[0], '(6=MH_DYLIB 正确)')
-print('cputype  = 0x%x' % struct.unpack_from('<i',b,4)[0])
-" "$APPDST/Frameworks/$GUESTNAME.dylib"
-
-# ---------- ④ 重签 ----------
-mkdir -p "$WORK/out/Payload"
-mv "$APPDST" "$WORK/out/Payload/"
+PY=python3
+command -v python3 >/dev/null 2>&1 || PY=python
 
 if [ -n "$P12" ] && [ -n "$PROV" ]; then
-  command -v zsign >/dev/null || { echo "缺 zsign: https://github.com/zhlynn/zsign/releases"; exit 1; }
-  zsign -k "$P12" -p "$PASS" -m "$PROV" -b "$BUNDLE_ID" -o "$OUT" "$WORK/out/Payload"
-else
-  # 不签，只打包，留给后面自己签
-  python -c "
-import zipfile,sys,os
-out=sys.argv[1]; root=sys.argv[2]
-with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED,compresslevel=1) as z:
-    for dp,dn,fn in os.walk(root):
+  # 有证书：先组装出未签名 ipa，解开再用 zsign 就地签，最后自己打包
+  command -v zsign >/dev/null || { echo "缺 zsign: https://github.com/zhlynn/zsign/releases" >&2; exit 1; }
+  WORK="$(mktemp -d)"
+  trap 'rm -rf "$WORK"' EXIT
+
+  "$PY" "$TOOLS/assemble_ipa.py" --host "$HOSTAPP" --guest "$SRC" \
+        -o "$WORK/unsigned.ipa" --bundle-id "$BUNDLE_ID"
+
+  ( cd "$WORK" && unzip -q unsigned.ipa )
+  # 不传 -e：不给时 zsign 从 profile 里取 entitlements，这是对的。
+  # 我们那份 entitlements 是 Xcode 模板，里面是 $(AppIdentifierPrefix) 这类
+  # 构建变量，喂给 zsign 会变成字面量，签出来的包直接废。
+  # 不传 -o：zsign 的 -o 在部分平台上会把输入父目录整包打进去。
+  zsign -k "$P12" -p "$PASS" -m "$PROV" -b "$BUNDLE_ID" "$WORK/Payload"
+
+  "$PY" - "$WORK" "$OUT" <<'PY'
+import os, sys, zipfile
+work, out = sys.argv[1], sys.argv[2]
+root = os.path.join(work, 'Payload')
+if not os.path.isdir(root):
+    raise SystemExit('zsign 后 Payload 不见了')
+with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+    for dp, dn, fn in os.walk(work):
+        if '.zsign_cache' in dp:
+            continue
         for f in fn:
-            p=os.path.join(dp,f)
-            z.write(p, os.path.relpath(p, root))
-print('wrote', out, '%.1f MB' % (os.path.getsize(out)/1048576))
-" "$OUT" "$WORK/out"
+            p = os.path.join(dp, f)
+            z.write(p, os.path.relpath(p, work))
+print('wrote', out, '%.1f MB' % (os.path.getsize(out) / 1048576))
+PY
+else
+  "$PY" "$TOOLS/assemble_ipa.py" --host "$HOSTAPP" --guest "$SRC" -o "$OUT" --bundle-id "$BUNDLE_ID"
+  echo
+  echo "未签名。用自己的 p12 签（解开后用 zsign 就地签，别用它的 -o）："
+  echo "  unzip -q \"$OUT\" -d pkg && zsign -k cert.p12 -p PASS -m app.mobileprovision -b $BUNDLE_ID pkg/Payload"
 fi
 
 echo
-echo "OUT $OUT  $(du -h "$OUT" | cut -f1)"
+echo "OUT $OUT"
 echo "装法: Sideloadly / SideStore / AltStore，或 xcrun devicectl device install app"

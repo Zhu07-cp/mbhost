@@ -329,8 +329,10 @@ def main(argv=None):
     assemble(os.path.abspath(a.host), os.path.abspath(a.guest) if a.guest else None, out, a.bundle_id)
     log("")
     log("OUT %s  %.1f MB  (%ds)" % (out, os.path.getsize(out) / 1048576.0, time.time() - t0))
-    log("未签名。用自己的 p12 签：")
-    log("  zsign -k cert.p12 -p PASS -m app.mobileprovision -b %s -o signed.ipa <解开的 Payload/>" % a.bundle_id)
+    log("未签名。用自己的 p12 签（先解开，再就地签 —— 别用 zsign 的 -o，")
+    log("它在部分平台上会把输入父目录整包打进去）：")
+    log('  unzip -q "%s" -d pkg && zsign -k cert.p12 -p PASS -m app.mobileprovision -b %s pkg/Payload'
+        % (out, a.bundle_id))
     return 0
 
 
