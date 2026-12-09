@@ -194,35 +194,47 @@ jobs:
       - name: 链接成可执行文件
         run: |
           exec > >(tee -a "$LOGFILE") 2>&1
-          set -euo pipefail
+          set -uo pipefail
           export PATH="$TC/bin:$PATH"
           export LD_LIBRARY_PATH="$TC/lib:${LD_LIBRARY_PATH:-}"
           cd mb-host/host
-          # 这套工具链的 ld 对 `-arch` 的解析和 Apple 官方不一样：
-          # 直接写 -arch 会报 "unable to disambiguate: -arch (did you mean --arch ?)"。
-          # 所以按 --arch / -arch / 不带 arch（ld 会从 .o 推）三种写法依次试，
-          # 谁能过用谁，并把用的哪一种写进日志。
-          COMMON=(-syslibroot "$SDK"
+
+          echo "---- ld 到底是什么"
+          ls -l "$TC/bin/ld" || true
+          readlink -f "$TC/bin/ld" || true
+          file "$TC/bin/ld" || true
+          ls "$TC/bin" | grep -iE "^ld|^ld64|lld" || true
+          echo "---- ld --help 前 50 行（看它认哪种选项拼法）"
+          ld --help 2>&1 | head -50 || true
+          echo "---- ld -version_details"
+          ld -version_details 2>&1 | head -5 || true
+
+          COMMON=(objs/main.o objs/MBAppDelegate.o objs/MBHostHook.o objs/MBLoader.o
+                  -syslibroot "$SDK"
                   -platform_version ios "$MINOS" "$SDKVER"
-                  -o MBHost -e _main objs/main.o objs/MBAppDelegate.o objs/MBHostHook.o objs/MBLoader.o
+                  -o MBHost -e _main
                   -framework UIKit -framework Foundation
                   -lobjc -lSystem
                   -rpath @executable_path/Frameworks)
+
           ok=0
-          for variant in "--arch arm64" "-arch arm64" ""; do
-            echo "---- ld $variant ..."
-            if ld $variant "${COMMON[@]}"; then ok=1; echo "OK 用写法: ld ${variant:-<不带 arch>}"; break; fi
-            echo "   ^ 这种写法不行，换下一种"
+          for variant in "" "-arch arm64" "--arch arm64" "-arch=arm64" "--arch=arm64"; do
+            echo "==== 尝试: ld ${variant:-<不带 arch>}"
+            rm -f MBHost
+            if ld $variant "${COMMON[@]}" 2>&1 | head -20; then :; fi
+            if [ -f MBHost ]; then ok=1; echo "OK 用写法: ld ${variant:-<不带 arch>}"; break; fi
           done
-          if [ "$ok" -ne 1 ]; then echo "三种写法都失败"; exit 1; fi
+          if [ "$ok" -ne 1 ]; then echo "所有写法都失败"; exit 1; fi
           ls -l MBHost
           file MBHost || true
-          python3 - <<'PY'
+          python3 - <<'PY2'
           import struct
-          d=open("MBHost","rb").read(32)
-          magic,cputype,_,filetype,ncmds,_=struct.unpack_from("<6I",d,0)
-          print("quick check: magic=%#x cputype=%#x filetype=%d ncmds=%d"%(magic,cputype,filetype,ncmds))
-          PY
+          d = open("MBHost", "rb").read(32)
+          magic, cputype, _, filetype, ncmds, _ = struct.unpack_from("<6I", d, 0)
+          print("quick check: magic=%#x cputype=%#x filetype=%d ncmds=%d" % (magic, cputype, filetype, ncmds))
+          if magic != 0xfeedfacf or cputype != 0x100000c or filetype != 2:
+              raise SystemExit("链接产物的 Mach-O 头不对")
+          PY2
 
       - name: 拼 .app（补 xcodebuild 会补的那几个 plist 键）
         run: |
