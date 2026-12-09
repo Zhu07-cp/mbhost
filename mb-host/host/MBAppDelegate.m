@@ -49,10 +49,18 @@ static UIWindow *gMBFatalWindow = nil;
     // argv[0] 用 guest 可执行文件的真实路径，和服务起真 App 时一致
     char *argv0 = (char *)guestApp.fileSystemRepresentation;
     int rc = MBLoadGuest(guestApp, 1, (char *[]){ argv0, NULL });
-    os_log(OS_LOG_DEFAULT, "[MB] MBLoadGuest rc=%d delegate=%{public}@", rc, MBGuestDelegate);
+    os_log(OS_LOG_DEFAULT, "[MB] MBLoadGuest rc=%d delegate=%{public}@ err=%{public}@",
+           rc, MBGuestDelegate, MBLastLoadError());
 
     if (rc != 0) {
-        [self showFatal:[NSString stringWithFormat:@"guest 起不来 rc=%d（看 Console 里 [MB] 开头的日志）", rc]];
+        // 真机上没接 Console 时，界面上只剩一个 rc 号是不够的：
+        // 「签名被 AMFI 拒」「地址空间不够」「依赖 framework 没签」都会落到 rc=-1。
+        // rc 放第一行（label 顶部永远可见），原因放第二行。
+        NSString *reason = MBLastLoadError();
+        NSString *msg = reason.length > 0
+            ? [NSString stringWithFormat:@"guest 起不来 rc=%d\n%@", rc, reason]
+            : [NSString stringWithFormat:@"guest 起不来 rc=%d（看 Console 里 [MB] 开头的日志）", rc];
+        [self showFatal:msg];
         return YES;
     }
     if (MBGuestDelegate.length == 0) {
@@ -115,8 +123,29 @@ static UIWindow *gMBFatalWindow = nil;
     }
 
     NSString *dst = [home stringByAppendingPathComponent:guestName];
-    if ([fm fileExistsAtPath:[dst stringByAppendingPathComponent:@"Info.plist"]]) {
+    NSString *sentinel = [home stringByAppendingPathComponent:@".mb_payload_ok"];
+
+    // 「拷完了没有」只认哨兵文件，不认 Info.plist。
+    // 首次拷贝几百 MB，被 watchdog / 用户切走 / 空间不足打断时，Info.plist 往往已经落地，
+    // 用「Info.plist 存在」判断会把这个残缺目录当成完整的 —— 之后每次启动都拿残缺 payload 起，
+    // 症状变成「每次崩得不一样」，而且永不重拷。
+    if ([fm fileExistsAtPath:sentinel] && [fm fileExistsAtPath:dst]) {
+        NSString *stamp = [NSString stringWithContentsOfFile:sentinel
+                                                    encoding:NSUTF8StringEncoding
+                                                       error:NULL];
+        os_log(OS_LOG_DEFAULT, "[MB] payload 哨兵命中，跳过拷贝: %{public}@（记录=%{public}@）",
+               dst, stamp);
         return dst;
+    }
+    if ([fm fileExistsAtPath:dst]) {
+        os_log_error(OS_LOG_DEFAULT,
+                     "[MB] 无哨兵但 dst 已存在 ⇒ 上次拷贝被打断，清掉重拷: %{public}@", dst);
+        NSError *removeError = nil;
+        if (![fm removeItemAtPath:dst error:&removeError]) {
+            os_log_error(OS_LOG_DEFAULT, "[MB] 清残留失败: %{public}@（仍继续尝试拷贝）", removeError);
+        }
+        // dst 不在、哨兵还在的情况也要清，否则下一轮会误判成「已就绪」
+        [fm removeItemAtPath:sentinel error:NULL];
     }
 
     NSError *error = nil;
@@ -130,10 +159,41 @@ static UIWindow *gMBFatalWindow = nil;
     // bundle 是只读的，guest 要往里写缓存，必须搬到可写位置。
     // 注意：首次启动要拷几百 MB，可能顶到启动 watchdog（见 notes/host-review.md）
     NSString *src = [payload stringByAppendingPathComponent:guestName];
+    // 拷贝开始前必须把哨兵摘掉：否则这次拷贝中途被杀，下一轮会看到「哨兵在 + dst 在」，
+    // 又把残缺目录当成完整的（这正是要修的那个 bug，别在重拷路径上重新引入一次）
+    [fm removeItemAtPath:sentinel error:NULL];
+    os_log(OS_LOG_DEFAULT, "[MB] 开始拷 payload（首次启动阻塞在这里，数百 MB）: %{public}@", src);
+    NSTimeInterval t0 = [NSDate timeIntervalSinceReferenceDate];
     error = nil;
     if (![fm copyItemAtPath:src toPath:dst error:&error]) {
-        os_log_error(OS_LOG_DEFAULT, "[MB] 拷 payload 失败: %{public}@", error);
+        // 用整数毫秒而不是 %f：os_log 的格式校验对浮点支持因 SDK 版本而异，别在这里踩
+        os_log_error(OS_LOG_DEFAULT, "[MB] 拷 payload 失败（耗时 %lu ms）: %{public}@",
+                     (unsigned long)(([NSDate timeIntervalSinceReferenceDate] - t0) * 1000.0), error);
         return nil;
+    }
+    NSTimeInterval cost = [NSDate timeIntervalSinceReferenceDate] - t0;
+
+    // 数一遍真拷出来的东西，写进哨兵：既证明「完整」，也给下次启动留一份可核对的基准
+    NSUInteger fileCount = 0;
+    unsigned long long byteCount = 0;
+    for (NSString *rel in [fm enumeratorAtPath:dst]) {
+        fileCount += 1;
+        NSDictionary *attrs = [fm attributesOfItemAtPath:[dst stringByAppendingPathComponent:rel]
+                                                   error:NULL];
+        NSNumber *size = [attrs objectForKey:NSFileSize];
+        if ([size isKindOfClass:[NSNumber class]]) {
+            byteCount += size.unsignedLongLongValue;
+        }
+    }
+    os_log(OS_LOG_DEFAULT, "[MB] payload 拷贝完成，耗时 %lu ms，%lu 个文件 / %llu 字节",
+           (unsigned long)(cost * 1000.0), (unsigned long)fileCount, byteCount);
+
+    NSString *stamp = [NSString stringWithFormat:@"files=%lu bytes=%llu cost=%.1fs",
+                       (unsigned long)fileCount, byteCount, cost];
+    NSError *stampError = nil;
+    if (![stamp writeToFile:sentinel atomically:YES encoding:NSUTF8StringEncoding error:&stampError]) {
+        // 哨兵写不下就宁可下次重拷，也不要在「不知道完整不完整」的状态上继续跑
+        os_log_error(OS_LOG_DEFAULT, "[MB] 写哨兵失败（下次启动会重拷）: %{public}@", stampError);
     }
     return dst;
 }

@@ -22,12 +22,52 @@
 #import <dlfcn.h>
 #import <os/log.h>
 #include <string.h>
+#include <stdarg.h>
 
 // Darwin 上取 envp 的标准做法（<crt_externs.h> 只在部分 SDK 里可见，直接声明符号更稳）
 extern char ***_NSGetEnviron(void);
 
 static struct mach_header_64 *gGuestHeader = NULL;
 static NSBundle *gGuestBundle = nil;
+
+// 最近一次 MBLoadGuest 失败的原因（给 screen 上的报错用，只保存一份）。
+// 为什么需要：真机上没接 Console 时，界面只有 rc=-1 一个数字，
+// 而「AMFI 拒签」「地址空间不够」「找不到 LC_MAIN」都会走到 rc=-1/-2，长得一模一样。
+static NSString *gMBLastLoadError = nil;
+
+/// 压成单行并截断。两件事：
+///  1) dlerror 里可能有换行（dyld 的 tried: 列表），上屏会把 label 撑得没法看；
+///  2) **只保留头部是不够的** —— dyld 的错误串格式是
+///     `dlopen(<很长的容器路径>, 0x5): tried: '<路径>' (code signature invalid (errno=1) ...)`，
+///     真正有用的"原因"在中间/结尾，而容器路径本身就一百多字符，砍掉尾巴等于什么都没说。
+///     所以取「头 40% + … + 尾 60%」。
+static NSString *MBTruncateText(NSString *text, NSUInteger limit) {
+    if (text == nil) {
+        return nil;
+    }
+    NSString *flat = [text stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    if (flat.length <= limit) {
+        return flat;
+    }
+    NSUInteger headLen = limit * 2 / 5;
+    NSUInteger tailLen = limit - headLen;
+    NSString *head = [flat substringToIndex:headLen];
+    NSString *tail = [flat substringFromIndex:(flat.length - tailLen)];
+    return [NSString stringWithFormat:@"%@…%@", head, tail];
+}
+
+/// 记录一次失败原因。只在 MBLoadGuest 内部用。
+static void MBSetLastLoadError(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    gMBLastLoadError = MBTruncateText(msg, 200);
+}
+
+NSString *MBLastLoadError(void) {
+    return gMBLastLoadError;
+}
 
 // iOS 的 main 实际是 4 个参数：argc / argv / envp / apple。
 // 第 4 个参数是 char **[]（apple 数组），不是 char **。
@@ -166,8 +206,12 @@ static NSString *MBLoadedImagePathFor(const char *needle) {
 
 int MBLoadGuest(NSString *guestAppPath, int argc, char *argv[]) {
     NSFileManager *fm = [NSFileManager defaultManager];
+    // 每次进来先清空：上一轮的原因不能残留到这一轮（成功时 MBLastLoadError() 必须是 nil）
+    gMBLastLoadError = nil;
+
     if (guestAppPath == nil || ![fm fileExistsAtPath:guestAppPath]) {
         os_log_error(OS_LOG_DEFAULT, "[MB] guest app 不存在: %{public}@", guestAppPath);
+        MBSetLastLoadError(@"guest 目录不存在: %@", guestAppPath ?: @"(nil)");
         return -1;
     }
 
@@ -175,6 +219,7 @@ int MBLoadGuest(NSString *guestAppPath, int argc, char *argv[]) {
     gGuestBundle = [NSBundle bundleWithPath:guestAppPath];
     if (gGuestBundle == nil) {
         os_log_error(OS_LOG_DEFAULT, "[MB] bundle 打不开: %{public}@", guestAppPath);
+        MBSetLastLoadError(@"bundle 打不开（Info.plist 缺失或坏了）: %@", guestAppPath);
         return -1;
     }
 
@@ -191,6 +236,7 @@ int MBLoadGuest(NSString *guestAppPath, int argc, char *argv[]) {
     if (dylibPath == nil) {
         os_log_error(OS_LOG_DEFAULT, "[MB] 四级查找都没找到 %{public}@.dylib（宿主 bundle=%{public}@，guest=%{public}@）",
                      name, MBHostBundlePath, guestAppPath);
+        MBSetLastLoadError(@"四级查找都没找到 %@.dylib（宿主 bundle=%@）", name, MBHostBundlePath ?: @"(空)");
         return -1;
     }
 
@@ -198,7 +244,10 @@ int MBLoadGuest(NSString *guestAppPath, int argc, char *argv[]) {
     // RTLD_NOW：guest 的 __stubs 必须全部绑好再跑，避免入口落在未绑定的桩上
     void *handle = dlopen(dylibPath.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
     if (handle == NULL) {
-        os_log_error(OS_LOG_DEFAULT, "[MB] dlopen 失败: %{public}s", dlerror());
+        const char *why = dlerror();
+        os_log_error(OS_LOG_DEFAULT, "[MB] dlopen 失败: %{public}s", why ? why : "(dlerror 为空)");
+        // 这一行就是真机上分「签名被拒 / 地址空间不够 / 依赖没签」的唯一依据，必须上屏
+        MBSetLastLoadError(@"dlopen 失败: %s", why ? why : "(dlerror 为空)");
         return -1;
     }
 
@@ -215,6 +264,7 @@ int MBLoadGuest(NSString *guestAppPath, int argc, char *argv[]) {
     }
     if (mh == NULL) {
         os_log_error(OS_LOG_DEFAULT, "[MB] 找不到 guest image header");
+        MBSetLastLoadError(@"dlopen 成功但 dyld 镜像表里找不到 guest header（路径 %@）", dylibPath.lastPathComponent);
         return -1;
     }
     gGuestHeader = mh;
@@ -222,6 +272,7 @@ int MBLoadGuest(NSString *guestAppPath, int argc, char *argv[]) {
     uint64_t offset = 0;
     if (!MBFindEntryOffset(mh, &offset)) {
         os_log_error(OS_LOG_DEFAULT, "[MB] 找不到 LC_MAIN");
+        MBSetLastLoadError(@"找不到 LC_MAIN（主二进制没改成 MH_DYLIB，或 header 被改坏）");
         return -2;
     }
 
@@ -235,5 +286,9 @@ int MBLoadGuest(NSString *guestAppPath, int argc, char *argv[]) {
     int rc = entry(argc, argv, envp, NULL);
     MBGuestEntryRunning = NO;
     os_log(OS_LOG_DEFAULT, "[MB] guest main 返回 %d", rc);
-    return rc == 0 ? 0 : -3;
+    if (rc != 0) {
+        MBSetLastLoadError(@"guest main 返回 %d（加载成功，是入口执行失败）", rc);
+        return -3;
+    }
+    return 0;
 }

@@ -17,3 +17,9 @@ uint8_t *MBGuestImageBase(void);
 
 /// 伪造给 guest 看的 NSBundle mainBundle；未加载时为 nil
 NSBundle *MBGuestBundle(void);
+
+/// 最近一次 MBLoadGuest 失败的原因（单行、已截断到 200 字符）；成功时为 nil。
+/// 只为让 UI 层把「rc=-1」这种编号换成能看懂的句子：真机上不接 Console 时，
+/// 「签名被 AMFI 拒」和「地址空间不足」现象完全一样，只有错误串能区分。
+/// 只读：每次 MBLoadGuest 进来会先清空，外部不要改写。
+NSString *MBLastLoadError(void);
