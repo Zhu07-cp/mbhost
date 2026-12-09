@@ -111,7 +111,9 @@ jobs:
           tar -xf tc.tar -C tc
           find tc -maxdepth 3 -type d | head -20
 
-          BIN="$(find tc -type f -name clang | head -1)"
+          # 注意：工具链里的 clang / ld / ldid 是**符号链接**（clang -> clang-10），
+          # 用 `find -type f` 会一个都找不到 —— 必须把符号链接也算进来。
+          BIN="$(find tc \( -type f -o -type l \) -name clang | head -1)"
           if [ -z "$BIN" ]; then
             echo "没找到 clang，实际文件："
             find tc -type f | head -40
