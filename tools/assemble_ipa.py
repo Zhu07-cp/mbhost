@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+# assemble_ipa.py — 把「未签名的 MBHost.app」和「微信 ipa」组装成一个完整的 ipa
+#
+#   为什么需要它：mb-host/pack.sh 里用了 PlistBuddy / du -sh / find -maxdepth，
+#   都是 macOS / Linux 专用；而实际组装是在 Windows 上做的（iOS 编译在 CI 上跑）。
+#   这个脚本只用标准库，三平台一致。
+#
+# 做的事情和 pack.sh 逐条对应：
+#   ① 微信主二进制 -> Frameworks/WeChat.dylib（调 tools/mb_pack.py）
+#   ② 微信 Frameworks/* 搬到 MBHost.app/Frameworks/
+#      —— WeChat.dylib 的 @rpath 是 @executable_path/Frameworks，
+#         @executable_path 指向宿主而不是 guest
+#   ③ 微信资源搬到 MBHost.app/WeChatPayload/WeChat/
+#   ④ 打 zip 成 ipa（不签名，留给使用者用自己的 p12 签）
+#
+# 用法：
+#   python tools/assemble_ipa.py --host MBHost.app --guest 微信.ipa -o MBHost-unsigned.ipa
+#   python tools/assemble_ipa.py --host MBHost.app -o shell-only.ipa      # 不含 payload 的空壳
+#
+# 注意：输出是「未签名」ipa。用 zsign / Sideloadly / SideStore 用自己的证书签。
+
+import argparse
+import json
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MB_PACK = os.path.join(HERE, "mb_pack.py")
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+# ---------------------------------------------------------------- zip 工具
+
+def unzip_all(zip_path, dest):
+    with zipfile.ZipFile(zip_path) as z:
+        z.extractall(dest)
+
+
+def add_tree(zf, src_root, arc_prefix=""):
+    """把 src_root 下的所有东西写进 zip，保留符号链接与可执行位。"""
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(src_root):
+        dirnames.sort()
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, src_root)
+            arc = os.path.join(arc_prefix, rel).replace("\\", "/")
+
+            if os.path.islink(full):
+                target = os.readlink(full)
+                zi = zipfile.ZipInfo(arc)
+                zi.create_system = 3                       # unix
+                zi.external_attr = (0o120777 << 16)         # S_IFLNK | 0777
+                zi.compress_type = zipfile.ZIP_STORED
+                zf.writestr(zi, target)
+                count += 1
+                continue
+
+            if not os.path.isfile(full):
+                continue
+
+            zi = zipfile.ZipInfo(arc, date_time=time.localtime(os.path.getmtime(full))[:6])
+            zi.create_system = 3
+            mode = os.stat(full).st_mode & 0o777
+            zi.external_attr = (0o100000 | mode) << 16
+            # 代码段本身已压缩过，deflate 只能省一点但慢很多；和 pack.sh 一样用 level 1
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            with open(full, "rb") as f:
+                zf.writestr(zi, f.read(), compresslevel=1)
+            count += 1
+    return count
+
+
+# ---------------------------------------------------------------- 组装
+
+def restore_code_signature_dataoff(dylib_path):
+    """把 LC_CODE_SIGNATURE.dataoff 恢复成改造前的值。
+
+    为什么必须做：mb_pack 把 dataoff / datasize 都清成 0（为了作废旧签名），
+    但签名工具拿 dataoff 当 codeLimit —— 0 会让 zsign 直接
+    "Build SHA256 CodeDirectory failed"，整次签名失败。
+    正确姿势是 datasize 保持 0（旧签名作废）、dataoff 恢复原值（给出 codeLimit）。
+    原值就在 mb_pack 写的 sidecar JSON 的 changes[] 里。
+    """
+    sidecar = dylib_path + ".json"
+    if not os.path.exists(sidecar):
+        log("      [warn] 没有 sidecar，跳过 dataoff 修正")
+        return
+    with open(sidecar, encoding="utf-8") as f:
+        meta = json.load(f)
+    before = None
+    for ch in meta.get("changes", []):
+        if ch.get("field") == "LC_CODE_SIGNATURE.dataoff":
+            before = int(str(ch["before"]), 0)
+            break
+    if not before:
+        log("      [dataoff] 原始值就是 0，无需修正")
+        return
+
+    with open(dylib_path, "r+b") as f:
+        head = f.read(32)
+        if len(head) < 32:
+            raise SystemExit("dylib 头部不完整")
+        ncmds = int.from_bytes(head[16:20], "little")
+        sizeofcmds = int.from_bytes(head[20:24], "little")
+        cmds = f.read(sizeofcmds)
+        o = 0
+        for _ in range(ncmds):
+            if o + 8 > len(cmds):
+                break
+            cmd = int.from_bytes(cmds[o:o + 4], "little")
+            cs = int.from_bytes(cmds[o + 4:o + 8], "little")
+            if cmd == 0x1D:                      # LC_CODE_SIGNATURE
+                f.seek(32 + o + 8)
+                f.write(before.to_bytes(4, "little"))
+                log("      [dataoff] 恢复成 0x%x（datasize 保持 0）" % before)
+                return
+            if cs < 8:
+                break
+            o += cs
+    raise SystemExit("dylib 里找不到 LC_CODE_SIGNATURE，无法修正 dataoff")
+
+
+def patch_guest_binary(guest_app_dir, guest_name, out_dylib):
+    """调 mb_pack.py 把 guest 主二进制改成 MH_DYLIB。"""
+    src = os.path.join(guest_app_dir, guest_name)
+    if not os.path.isfile(src):
+        raise SystemExit("guest 主二进制不存在: %s" % src)
+    log("[1/4] 改造 %s -> %s" % (src, out_dylib))
+    r = subprocess.run([sys.executable, MB_PACK, src, "-o", out_dylib],
+                       capture_output=True, text=True)
+    sys.stdout.write(r.stdout)
+    if r.returncode != 0:
+        sys.stderr.write(r.stderr)
+        raise SystemExit("mb_pack.py 失败 (rc=%d)" % r.returncode)
+
+    # 改完自己验一遍，别把没改对的东西打进去
+    with open(out_dylib, "rb") as f:
+        head = f.read(32)
+    filetype = int.from_bytes(head[12:16], "little")
+    if filetype != 6:
+        raise SystemExit("改造后 filetype=%d，不是 MH_DYLIB(6)" % filetype)
+    log("      filetype = 6 (MH_DYLIB)  OK")
+    restore_code_signature_dataoff(out_dylib)
+
+
+def set_bundle_id(app_dir, bundle_id):
+    plist_path = os.path.join(app_dir, "Info.plist")
+    with open(plist_path, "rb") as f:
+        info = plistlib.load(f)
+    old = info.get("CFBundleIdentifier")
+    info["CFBundleIdentifier"] = bundle_id
+    with open(plist_path, "wb") as f:
+        plistlib.dump(info, f)
+    log("[4/4] CFBundleIdentifier %s -> %s" % (old, bundle_id))
+
+
+def assemble(host_app, guest_ipa, out_ipa, bundle_id):
+    work = tempfile.mkdtemp(prefix="assemble-")
+    try:
+        stage = os.path.join(work, "stage")
+        payload = os.path.join(stage, "Payload")
+        os.makedirs(payload, exist_ok=True)
+
+        app_dir = os.path.join(payload, os.path.basename(host_app))
+        shutil.copytree(host_app, app_dir, symlinks=True)
+        log("[0/4] 宿主 %s -> %s" % (host_app, app_dir))
+
+        if guest_ipa:
+            src_root = os.path.join(work, "src")
+            os.makedirs(src_root, exist_ok=True)
+            log("[1/4] 解 %s" % guest_ipa)
+            unzip_all(guest_ipa, src_root)
+            payloads = [d for d in os.listdir(os.path.join(src_root, "Payload"))
+                        if d.endswith(".app")] if os.path.isdir(os.path.join(src_root, "Payload")) else []
+            if not payloads:
+                raise SystemExit("源 ipa 里没有 Payload/*.app")
+            guest_name = os.path.splitext(sorted(payloads)[0])[0]
+            guest_app = os.path.join(src_root, "Payload", sorted(payloads)[0])
+            log("      guest = %s (%s)" % (guest_app, guest_name))
+
+            dylib_dir = os.path.join(work, "dylib")
+            os.makedirs(dylib_dir, exist_ok=True)
+            dylib = os.path.join(dylib_dir, guest_name + ".dylib")
+            patch_guest_binary(guest_app, guest_name, dylib)
+
+            log("[2/4] 资源 -> WeChatPayload/%s.app" % guest_name)
+            res_dst = os.path.join(app_dir, "WeChatPayload", guest_name + ".app")
+            os.makedirs(res_dst, exist_ok=True)
+            skip = {guest_name, "SC_Info", "_CodeSignature", "Frameworks"}
+            n = 0
+            for entry in sorted(os.listdir(guest_app)):
+                if entry in skip:
+                    continue
+                s = os.path.join(guest_app, entry)
+                d = os.path.join(res_dst, entry)
+                if os.path.isdir(s) and not os.path.islink(s):
+                    shutil.copytree(s, d, symlinks=True)
+                else:
+                    shutil.copy2(s, d, follow_symlinks=False)
+                n += 1
+            log("      搬了 %d 项" % n)
+
+            log("[3/4] framework -> 宿主 Frameworks/")
+            fw_src = os.path.join(guest_app, "Frameworks")
+            fw_dst = os.path.join(app_dir, "Frameworks")
+            os.makedirs(fw_dst, exist_ok=True)
+            if os.path.isdir(fw_src):
+                for entry in sorted(os.listdir(fw_src)):
+                    s = os.path.join(fw_src, entry)
+                    d = os.path.join(fw_dst, entry)
+                    if os.path.isdir(s) and not os.path.islink(s):
+                        shutil.copytree(s, d, symlinks=True)
+                    else:
+                        shutil.copy2(s, d, follow_symlinks=False)
+                log("      搬了 %d 个 framework/资源" % len(os.listdir(fw_src)))
+            shutil.copy2(dylib, os.path.join(fw_dst, guest_name + ".dylib"))
+            log("      主二进制 -> Frameworks/%s.dylib" % guest_name)
+        else:
+            log("[1-3/4] 无 guest，只打空壳（装上会显示 payload 未找到）")
+
+        set_bundle_id(app_dir, bundle_id)
+
+        log("[打包] 写 %s" % out_ipa)
+        with zipfile.ZipFile(out_ipa, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+            cnt = add_tree(zf, stage, "")
+        size = os.path.getsize(out_ipa)
+        log("        %d 个文件, %.1f MB" % (cnt, size / 1048576.0))
+
+        # 自检：ipa 里必须能找到 Payload/<app>/Info.plist
+        with zipfile.ZipFile(out_ipa) as zf:
+            names = zf.namelist()
+            must = os.path.join("Payload", os.path.basename(host_app), "Info.plist").replace("\\", "/")
+            if must not in names:
+                raise SystemExit("产物里缺 %s，打包失败" % must)
+            if guest_ipa:
+                dylib_arc = os.path.join("Payload", os.path.basename(host_app),
+                                         "Frameworks", guest_name + ".dylib").replace("\\", "/")
+                if dylib_arc not in names:
+                    raise SystemExit("产物里缺 %s" % dylib_arc)
+                log("[自检] OK: 结构与 dylib 均就位")
+        return out_ipa
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="组装 MBHost 可安装 ipa（未签名）")
+    ap.add_argument("--host", required=True, help="未签名的 MBHost.app 目录")
+    ap.add_argument("--guest", default=None, help="微信 ipa（不给就是空壳）")
+    ap.add_argument("-o", "--out", required=True, help="输出 ipa")
+    ap.add_argument("--bundle-id", default="com.mb.host")
+    a = ap.parse_args(argv)
+
+    if not os.path.isdir(a.host):
+        raise SystemExit("--host 不是目录: %s" % a.host)
+
+    out = os.path.abspath(a.out)
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+    t0 = time.time()
+    assemble(os.path.abspath(a.host), os.path.abspath(a.guest) if a.guest else None, out, a.bundle_id)
+    log("")
+    log("OUT %s  %.1f MB  (%ds)" % (out, os.path.getsize(out) / 1048576.0, time.time() - t0))
+    log("未签名。用自己的 p12 签：")
+    log("  zsign -k cert.p12 -p PASS -m app.mobileprovision -b %s -o signed.ipa <解开的 Payload/>" % a.bundle_id)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

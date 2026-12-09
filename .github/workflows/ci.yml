@@ -207,6 +207,19 @@ jobs:
           # 这一步怎么失败都不许影响 job 结论
           exit 0
 
+      # ---- 产物上传：没有这一步，编出来也拿不到 app ----
+      #   只传未签名的 .app（几百 KB 到几 MB），不传 ipa —— payload 有 500MB，
+      #   既不进仓库也不进 artifact（Free 计划 artifact 存储只有 500MB）。
+      #   本地用 tools/assemble_ipa.py 把它和微信 payload 组装成完整 ipa。
+      - name: 上传 MBHost.app
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MBHost-app-unsigned
+          path: mb-host/build/Build/Products/Release-iphoneos/MBHost.app
+          if-no-files-found: warn
+          retention-days: 7
+
       - name: 汇总
         if: always()
         env:
