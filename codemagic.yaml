@@ -216,12 +216,16 @@ workflows:
 
           echo "---- MBHost-shell-unsigned.ipa（只含宿主，无 payload）----"
           STAGE="$HOME/shell-ipa"
+          # 显式取绝对路径，不依赖 $OLDPWD（子 shell 里 cd 之后它才是期望值，
+          # 换个 shell 实现就可能拿到别的东西）
+          IPA="$(pwd)/MBHost-shell-unsigned.ipa"
+          rm -f "$IPA"
           rm -rf "$STAGE"
           mkdir -p "$STAGE/Payload"
           ditto "$APP" "$STAGE/Payload/MBHost.app" || true
           if [ -d "$STAGE/Payload/MBHost.app" ]; then
-            ( cd "$STAGE" && zip -qry "$OLDPWD/MBHost-shell-unsigned.ipa" Payload ) || true
-            ls -l MBHost-shell-unsigned.ipa 2>/dev/null || true
+            ( cd "$STAGE" && zip -qry "$IPA" Payload ) || true
+            ls -l "$IPA" 2>/dev/null || true
             echo "（空壳 ipa 仅供签名/启动烟雾测试；完整 ipa 见 tools/assemble_ipa.py）"
           else
             echo "（空壳 ipa 跳过）"
