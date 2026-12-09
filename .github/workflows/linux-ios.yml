@@ -143,7 +143,16 @@ jobs:
             find tc -type f | head -40
             exit 1
           fi
-          TC="${BIN%/bin/clang}"
+          # 必须转成**绝对路径**：这一步之后 CI 会在子目录里 cd（例如 mb-host/host），
+          # 相对路径的 $TC 到那时就指到别的地方去了 —— 上一版就是这么把
+          # 编译/链接都悄悄换成系统 clang / 系统 GNU ld 的（GNU ld 不认识 -arch，
+          # 报的却是 "unable to disambiguate"，非常难查）。
+          TC="$(cd "$(dirname "$BIN")/.." && pwd)"
+          if [ ! -x "$TC/bin/ld" ]; then
+            echo "工具链里没有 ld（$TC/bin/ld）"
+            ls "$TC/bin" | head -30
+            exit 1
+          fi
           echo "TC=$TC" >> "$GITHUB_ENV"
           ls "$TC/bin" | head -20
           export LD_LIBRARY_PATH="$TC/lib:${LD_LIBRARY_PATH:-}"
@@ -180,6 +189,10 @@ jobs:
           export LD_LIBRARY_PATH="$TC/lib:${LD_LIBRARY_PATH:-}"
           cd mb-host/host
           mkdir -p objs
+          case "$(command -v clang)" in
+            "$TC/bin/"*) echo "clang = $(command -v clang)" ;;
+            *) echo "clang 没走工具链，落到了 $(command -v clang)"; exit 1 ;;
+          esac
           # 与 tools/build_on_server.py 里那套参数一致：arm64 + ARC + blocks
           for f in main.m MBAppDelegate.m MBHostHook.m MBLoader.m; do
             echo "---- $f"
@@ -200,6 +213,10 @@ jobs:
           cd mb-host/host
 
           echo "---- ld 到底是什么"
+          case "$(command -v ld)" in
+            "$TC/bin/"*) echo "ld = $(command -v ld)" ;;
+            *) echo "ld 没走工具链，落到了 $(command -v ld)（很可能就是 GNU ld）"; exit 1 ;;
+          esac
           ls -l "$TC/bin/ld" || true
           readlink -f "$TC/bin/ld" || true
           file "$TC/bin/ld" || true
