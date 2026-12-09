@@ -20,8 +20,13 @@
 #    · 编译用 -isysroot 指 SDK，链接用 -syslibroot（ld64 的写法与之不同）
 #    · -platform_version ios <minos> <sdkver> 决定 LC_BUILD_VERSION 的 platform=IOS，
 #      少了它就变成 macOS 目标，链进 ipa 会被安装器拒
-#    · minos 必须 ≤ SDK 版本；SDK 版本与 minos 都能用 workflow_dispatch 的入参覆盖，
-#      因为 clang 10 啃不啃得动某个版本的 SDK 头文件是经验问题，试一次就知道了
+#    · minos 必须 ≤ SDK 版本；SDK 版本与 minos 都能用 workflow_dispatch 的入参覆盖
+#    · 默认钉在 iPhoneOS14.5.sdk：clang 10 啃不动 15.6 SDK 的头文件 ——
+#      NSBundle.h 的 NS_FORMAT_ARGUMENT(1) 报 "function does not return NSString"、
+#      NSURLSession.h 的 _Nullable_result 直接 "expected ')'"，这两个都是 clang 12+ 才有的
+#      （notes/Linux上编译iOS.md 里已经踩过同一个坑）。14.5 是能过编的最高一版。
+#      宿主 MinimumOSVersion 跟着变 14.0，装到 iOS 15+ 设备上没有任何影响
+#      （微信自己那套 MinimumOSVersion=15.0 在 guest bundle 里，安装器只看外层）。
 #    · 产物断言用 python 解 Mach-O，不 grep 文本
 # =============================================================================
 
@@ -31,12 +36,12 @@ on:
   workflow_dispatch:
     inputs:
       sdk_version:
-        description: "theos/sdks 里的 SDK 版本（15.6 / 14.5 / 13.7 …）"
-        default: "15.6"
+        description: "theos/sdks 里的 SDK 版本（14.5 / 15.6 / 13.7 …）"
+        default: "14.5"
         required: true
       min_os:
         description: "LC_BUILD_VERSION 的 minos（必须 <= sdk_version）"
-        default: "15.0"
+        default: "14.0"
         required: true
   push:
     branches: ["**"]
@@ -165,7 +170,7 @@ jobs:
       - name: 下载 iPhoneOS SDK（theos/sdks，stripped 头文件 + .tbd 存根）
         run: |
           set -euo pipefail
-          SDKVER="${{ inputs.sdk_version || '15.6' }}"
+          SDKVER="${{ inputs.sdk_version || '14.5' }}"
           # 只取需要的那个目录：sparse-checkout 避免拉 AppleTVOS 之类无关的 SDK
           git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git sdks
           ( cd sdks && git sparse-checkout set "iPhoneOS${SDKVER}.sdk" )
@@ -177,7 +182,7 @@ jobs:
           fi
           echo "SDK=$SDK" >> "$GITHUB_ENV"
           echo "SDKVER=$SDKVER" >> "$GITHUB_ENV"
-          echo "MINOS=${{ inputs.min_os || '15.0' }}" >> "$GITHUB_ENV"
+          echo "MINOS=${{ inputs.min_os || '14.0' }}" >> "$GITHUB_ENV"
           du -sh "$SDK"
           ls "$SDK/System/Library/Frameworks/UIKit.framework" | head
 
@@ -341,7 +346,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: MBHost-linux-${{ inputs.sdk_version || '15.6' }}
+          name: MBHost-linux-${{ inputs.sdk_version || '14.5' }}
           path: |
             out/MBHost-linux.zip
             out/MBHost.app
