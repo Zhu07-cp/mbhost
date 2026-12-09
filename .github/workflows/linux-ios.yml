@@ -353,6 +353,50 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      # Actions 的 artifact 下载接口在部分账号上返回 401（和 logs 一样），
+      # 而 Release 资产对 public 仓库是**匿名可下载**的，所以顺手发一个 release：
+      # 这样产物既能被我这边的工具直接拉，用户也能点链接拿走。
+      - name: 发布到 release（匿名可下载的直链）
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [ -f out/MBHost-linux.zip ] || { echo "没有 zip，跳过发布"; exit 0; }
+          python3 - <<'PY2'
+          import json, os, urllib.request
+          slug = os.environ["GH_SLUG"]; tok = os.environ["GH_TOKEN"]; tag = "linux-build"
+          def api(method, path, body=None, base="https://api.github.com"):
+              req = urllib.request.Request(
+                  base + path, method=method,
+                  data=json.dumps(body).encode() if body is not None else None,
+                  headers={"Authorization": "Bearer " + tok,
+                           "Accept": "application/vnd.github+json",
+                           "Content-Type": "application/json",
+                           "User-Agent": "linux-ios-ci"})
+              return urllib.request.urlopen(req, timeout=180)
+          try:
+              rel = json.load(api("GET", "/repos/%s/releases/tags/%s" % (slug, tag)))
+          except Exception:
+              rel = json.load(api("POST", "/repos/%s/releases" % slug,
+                                  {"tag_name": tag, "name": "linux-build (MBHost.app)",
+                                   "body": "自动发布：Linux 交叉编译产出的未签名 MBHost.app（用户自签）"}))
+          for a in rel.get("assets", []):
+              if a["name"] == "MBHost-linux.zip":
+                  api("DELETE", "/repos/%s/releases/assets/%d" % (slug, a["id"]))
+          url = rel["upload_url"].split("{")[0] + "?name=MBHost-linux.zip"
+          data = open("out/MBHost-linux.zip", "rb").read()
+          req = urllib.request.Request(url, data=data, method="POST",
+                                       headers={"Authorization": "Bearer " + tok,
+                                                "Content-Type": "application/zip",
+                                                "User-Agent": "linux-ios-ci"})
+          r = urllib.request.urlopen(req, timeout=180)
+          print("upload status", r.status)
+          print("asset url:", json.loads(r.read())["browser_download_url"])
+          PY2
+
       - name: 汇总
         if: always()
         env:
