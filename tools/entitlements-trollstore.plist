@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- TrollStore keeps the IPA's own entitlements. siriactionsd (hotd0g) cuts
+	     off a caller whose application-identifier is missing or does not name
+	     the installed bundle ID. -->
+	<key>application-identifier</key>
+	<string>GLASSHELP0.com.zhosix.glass</string>
+	<key>com.apple.security.application-groups</key>
+	<array><string>group.com.zhosix.glass</string></array>
+	</dict>
+</plist>
